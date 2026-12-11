@@ -1,0 +1,77 @@
+<Application xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="Postix.App"
+             RequestedThemeVariant="Default">
+  <!-- Postix's design tokens (the same as the Mac app): graphite surfaces, one calm blue accent, muted signal colours -->
+  <Application.Resources>
+    <ResourceDictionary>
+      <ResourceDictionary.ThemeDictionaries>
+      <ResourceDictionary x:Key="Light">
+        <SolidColorBrush x:Key="Rail" Color="#ECECEF"/>
+        <SolidColorBrush x:Key="Sidebar" Color="#F4F4F6"/>
+        <SolidColorBrush x:Key="Chrome" Color="#E9E9EC"/>
+        <SolidColorBrush x:Key="Page" Color="#FAFAFB"/>
+        <SolidColorBrush x:Key="Surface" Color="#FFFFFF"/>
+        <SolidColorBrush x:Key="SurfaceAlt" Color="#F6F6F8"/>
+        <SolidColorBrush x:Key="Border" Color="#E2E2E7"/>
+        <SolidColorBrush x:Key="BorderStrong" Color="#CFCFD6"/>
+        <SolidColorBrush x:Key="Text" Color="#1B1C20"/>
+        <SolidColorBrush x:Key="TextSecondary" Color="#62636C"/>
+        <SolidColorBrush x:Key="TextTertiary" Color="#9A9BA3"/>
+        <SolidColorBrush x:Key="Hover" Color="#E7E7EC"/>
+        <SolidColorBrush x:Key="Selected" Color="#E3E7FB"/>
+        <SolidColorBrush x:Key="Accent" Color="#3E5BD8"/>
+        <SolidColorBrush x:Key="AccentFill" Color="#3E5BD8"/>
+        <SolidColorBrush x:Key="Green" Color="#1F8A5B"/>
+        <SolidColorBrush x:Key="Red" Color="#C4372C"/>
+        <SolidColorBrush x:Key="Amber" Color="#B86E00"/>
+        <SolidColorBrush x:Key="Blue" Color="#2D63C8"/>
+        <SolidColorBrush x:Key="Purple" Color="#7A4FD0"/>
+        <SolidColorBrush x:Key="Teal" Color="#14807A"/>
+        <SolidColorBrush x:Key="JsonKey" Color="#7A4FD0"/>
+        <SolidColorBrush x:Key="JsonString" Color="#1F8A5B"/>
+        <SolidColorBrush x:Key="JsonNumber" Color="#B86E00"/>
+        <SolidColorBrush x:Key="JsonLiteral" Color="#2D63C8"/>
+      </ResourceDictionary>
+      <ResourceDictionary x:Key="Dark">
+        <SolidColorBrush x:Key="Rail" Color="#111214"/>
+        <SolidColorBrush x:Key="Sidebar" Color="#16171A"/>
+        <SolidColorBrush x:Key="Chrome" Color="#131416"/>
+        <SolidColorBrush x:Key="Page" Color="#1B1C1F"/>
+        <SolidColorBrush x:Key="Surface" Color="#212226"/>
+        <SolidColorBrush x:Key="SurfaceAlt" Color="#26272C"/>
+        <SolidColorBrush x:Key="Border" Color="#2F3036"/>
+        <SolidColorBrush x:Key="BorderStrong" Color="#3D3E46"/>
+        <SolidColorBrush x:Key="Text" Color="#E8E9EC"/>
+        <SolidColorBrush x:Key="TextSecondary" Color="#9B9DA6"/>
+        <SolidColorBrush x:Key="TextTertiary" Color="#6A6C75"/>
+        <SolidColorBrush x:Key="Hover" Color="#24252A"/>
+        <SolidColorBrush x:Key="Selected" Color="#262B44"/>
+        <SolidColorBrush x:Key="Accent" Color="#7B91F5"/>
+        <SolidColorBrush x:Key="AccentFill" Color="#4A5FD6"/>
+        <SolidColorBrush x:Key="Green" Color="#4CC38A"/>
+        <SolidColorBrush x:Key="Red" Color="#F07167"/>
+        <SolidColorBrush x:Key="Amber" Color="#F0B04B"/>
+        <SolidColorBrush x:Key="Blue" Color="#6EA0F5"/>
+        <SolidColorBrush x:Key="Purple" Color="#A98BFA"/>
+        <SolidColorBrush x:Key="Teal" Color="#4FC4BC"/>
+        <SolidColorBrush x:Key="JsonKey" Color="#A98BFA"/>
+        <SolidColorBrush x:Key="JsonString" Color="#4CC38A"/>
+        <SolidColorBrush x:Key="JsonNumber" Color="#F0B04B"/>
+        <SolidColorBrush x:Key="JsonLiteral" Color="#6EA0F5"/>
+      </ResourceDictionary>
+      </ResourceDictionary.ThemeDictionaries>
+      <FontFamily x:Key="Mono">Cascadia Mono, Consolas, Menlo, monospace</FontFamily>
+    </ResourceDictionary>
+  </Application.Resources>
+  <Application.Styles>
+    <FluentTheme>
+      <FluentTheme.Palettes>
+        <ColorPaletteResources x:Key="Light" Accent="#FF3E5BD8" RegionColor="#FFFAFAFB"/>
+        <ColorPaletteResources x:Key="Dark" Accent="#FF7B91F5" RegionColor="#FF1B1C1F" AltHigh="#FF1B1C1F"
+                               ChromeMediumLow="#FF212226" ChromeMedium="#FF26272C" ChromeLow="#FF212226"/>
+      </FluentTheme.Palettes>
+    </FluentTheme>
+    <StyleInclude Source="avares://Postix/UI/Styles.axaml"/>
+  </Application.Styles>
+</Application>

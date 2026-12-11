@@ -22,6 +22,19 @@
 - What gets logged: launch and quit, every request (method, URL, status, time, size, test counts), network and script errors, cancels, saves, imports, exports, Runner runs and failed disk writes.
 - What never gets logged: request and response bodies, header values, variable values, `console.log` text (only the line count), query values and passwords in URLs (`?token=***`).
 
+## Windows
+
+`windows/Postix.Windows` is the Windows version (.NET 10 + Avalonia, scripts in Jint): collections, environments and
+Globals (Secret values encrypted with DPAPI for your Windows user), history (encrypted), tabs, Params / Authorization /
+Headers / Body / Scripts / Settings, curl paste and export, Postman import and export, the collection runner, the
+response's arrival time and coloured duration, and the "Report a bug" button. Flows are Mac-only for now.
+
+- Download `Postix-<version>-Setup.exe` (or the portable `.zip`) from the release.
+- Data lives in `%APPDATA%\Postix`, logs in `%APPDATA%\Postix\Logs`.
+- It's built by `.github/workflows/windows.yml` on a real Windows machine, which runs `Postix.exe --selftest` and the
+  headless window check `Postix.exe --ui-check <dir>` before making the installer.
+- On a Mac: `cd windows/Postix.Windows && dotnet run -- --selftest` (or `--ui-check <dir>`).
+
 ## Reporting a bug
 
 The round bug button in the bottom-right corner opens "Report a bug" (on the first launch it pulses with a hint).
