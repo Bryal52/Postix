@@ -52,6 +52,12 @@ final class AppModel: ObservableObject {
     @Published var quickLookShown = false
     /// Tab asking where to save (⌘S on a request that isn't in a collection).
     @Published var saveAsTab: UUID?
+    /// The "Report a bug" window.
+    @Published var bugReportOpen = false
+    /// The last issue link made (for the UI check; the real app opens it in the browser).
+    var lastBugReportURL: URL?
+    /// A window for checks and previews: never opens the browser or touches the user's files.
+    var isPreview: Bool { workspaceStore == nil }
 
     let transport: HTTPTransport
     private let workspaceStore: WorkspaceStore?

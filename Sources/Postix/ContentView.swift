@@ -33,6 +33,7 @@ struct ContentView: View {
                     .id(app.selectedId)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(Palette.page)
+                    .overlay(alignment: .bottomTrailing) { BugButton() }
             }
         }
         .background(WindowChrome())
@@ -45,6 +46,7 @@ struct ContentView: View {
         .sheet(isPresented: Binding(get: { app.saveAsTab != nil }, set: { if !$0 { app.saveAsTab = nil } })) {
             if let id = app.saveAsTab { SaveAsSheet(tabId: id) }
         }
+        .sheet(isPresented: $app.bugReportOpen) { BugReportSheet() }
         .onAppear { [weak app] in VariableHover.provider = { name in app?.variableInfo(name) ?? VariableInfo(name: name, value: nil, scope: "") } }
     }
 

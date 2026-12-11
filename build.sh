@@ -3,7 +3,7 @@
 # Removes only dist/Postix.app, never the whole dist/ folder. Does not launch the app.
 set -e
 cd "$(dirname "$0")"
-VERSION=1.0.0
+VERSION=1.1.0
 
 swift build -c release --product Postix
 swift build -c release --product postix-check

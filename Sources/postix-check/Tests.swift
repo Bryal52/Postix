@@ -495,6 +495,7 @@ enum Tests {
         variableHintTests()
         securityTests()
         keychainTests()
+        bugReportTests()
         flowTests()
         print(failures == 0 ? "selftest: OK" : "selftest: \(failures) failure(s)")
         return failures == 0 ? 0 : 1

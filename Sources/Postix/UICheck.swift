@@ -514,6 +514,35 @@ enum UICheck {
             }
         }
 
+        // 8c. "Report a bug": the corner button pulses with a hint until it's seen; a click opens the report
+        do {
+            let defaults = UserDefaults.standard
+            let saved = defaults.object(forKey: BugButton.hintKey)
+            defer { if let saved { defaults.set(saved, forKey: BugButton.hintKey) } else { defaults.removeObject(forKey: BugButton.hintKey) } }
+            defaults.removeObject(forKey: BugButton.hintKey)
+            for dark in [false, true] {
+                let app = AppModel(preview: ws, tabs: [], transport: server)
+                app.open(request: pay.id, in: coll.id)
+                Win(ContentView(), model: app, dark: dark).snapshot(shot("30-bug-hint-\(dark ? "dark" : "light")"))
+            }
+            let app = AppModel(preview: ws, tabs: [], transport: server)
+            let w = Win(ContentView(), model: app)
+            // The 1280×820 view sits centred in the host, which also covers the title bar
+            let hb = w.host.bounds
+            let inset = NSPoint(x: (hb.width - 1280) / 2, y: (hb.height - 820) / 2)
+            w.click(at: NSPoint(x: inset.x + 1280 - 14 - 15, y: inset.y + 820 - 12 - 15))
+            spin(0.5) { app.bugReportOpen }
+            expect(app.bugReportOpen, "clicking the bug button opens the report")
+            expect(defaults.bool(forKey: BugButton.hintKey), "the first-launch hint is gone after the first click")
+            app.bugReportOpen = false
+            w.window.orderOut(nil)
+            Win(ContentView(), model: app).snapshot(shot("30-bug-quiet"))
+            for dark in [false, true] {
+                Win(BugReportSheet().background(Palette.page), model: app, size: NSSize(width: 480, height: 600), dark: dark)
+                    .snapshot(shot("30-bug-sheet-\(dark ? "dark" : "light")"))
+            }
+        }
+
         // 9. Real mouse clicks in the top bar (where the title bar used to be): the eye opens the environment
         do {
             let app = AppModel(preview: ws, tabs: [], transport: server)

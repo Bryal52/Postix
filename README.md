@@ -22,6 +22,14 @@
 - What gets logged: launch and quit, every request (method, URL, status, time, size, test counts), network and script errors, cancels, saves, imports, exports, Runner runs and failed disk writes.
 - What never gets logged: request and response bodies, header values, variable values, `console.log` text (only the line count), query values and passwords in URLs (`?token=***`).
 
+## Reporting a bug
+
+The round bug button in the bottom-right corner opens "Report a bug" (on the first launch it pulses with a hint).
+It fills in a GitHub issue — what happened, the Postix and macOS versions and, if you leave the box on, the last
+200 log lines with host names, query strings, quoted names, e-mails and the home folder hidden — and opens it in your
+browser. Nothing is sent until you read it there and press Submit. "Show what will be sent" shows the exact text.
+A screenshot of the window can be saved to Downloads to drag into the issue.
+
 ## Security
 
 - Data and log folders are readable only by you (folders 0700, files 0600); older files are tightened on launch.
