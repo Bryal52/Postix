@@ -55,7 +55,7 @@ struct Sidebar: View {
             switch app.sidebar {
             case .collections: CollectionsTree(search: search)
             case .environments: EnvironmentsList(search: search)
-            case .flows: FlowsList(search: search)
+            case .flows: if FeatureFlags.shared.on(.flows) { FlowsList(search: search) } else { FeatureOffView(feature: .flows) }
             case .history: HistoryList(search: search)
             }
         }
@@ -67,6 +67,7 @@ struct Sidebar: View {
 
 struct CollectionsTree: View {
     @EnvironmentObject var app: AppModel
+    @ObservedObject private var flags = FeatureFlags.shared
     let search: String
     @UIState private var expanded: Set<UUID> = []
     @UIState private var seeded = false
@@ -131,11 +132,15 @@ struct CollectionsTree: View {
                 onToggle: { toggle(c.id) }, onOpen: { toggle(c.id) })
             .contextMenu {
                 Button("Add Request") { expanded.insert(c.id); app.newRequest(in: c.id, folder: nil) }
+                if flags.on(.grpc) { Button("Add gRPC Request") { expanded.insert(c.id); app.newGrpcRequest(in: c.id, folder: nil) } }
                 Button("Add Folder") { expanded.insert(c.id); app.newFolder(in: c.id, folder: nil) }
                 Divider()
                 Button("Variables and Scripts…") { app.open(.collection(c.id)) }
-                Button("Run collection") { app.open(.runner(c.id)) }
+                if flags.on(.runner) { Button("Run collection") { app.open(.runner(c.id)) } }
+                if flags.on(.mockServer) { Button(MockServers.shared.isRunning(c.id) ? "Mock Server (running)…" : "Start Mock Server") { app.startMockServer(c.id) } }
                 Button("Export (Postman v2.1)…") { ImportExport.export(c) }
+                if flags.on(.docs) { Button("Export Documentation (HTML)…") { DocsExport.shared.start(c.id) } }
+                if Features.passwordExport { Button("Export with Password…") { ImportExport.exportLocked(c) } }
                 Divider()
                 Button("Rename") { app.renaming = c.id }
                 Button("Duplicate") { app.duplicateItem(c.id) }
@@ -157,6 +162,9 @@ struct CollectionsTree: View {
             case .request(let r):
                 if query.isEmpty || matches(r.name) || matches(r.spec.url) {
                     requestRow(r, collection: collection, depth: depth)
+                    if expanded.contains(r.id) {
+                        if flags.on(.examples) { ForEach(r.examples) { e in exampleRow(e, depth: depth + 1) } }
+                    }
                 }
             }
         })
@@ -170,10 +178,11 @@ struct CollectionsTree: View {
             .draggable(f.id.uuidString)
             .contextMenu {
                 Button("Add Request") { expanded.insert(f.id); app.newRequest(in: collection, folder: f.id) }
+                if flags.on(.grpc) { Button("Add gRPC Request") { expanded.insert(f.id); app.newGrpcRequest(in: collection, folder: f.id) } }
                 Button("Add Folder") { expanded.insert(f.id); app.newFolder(in: collection, folder: f.id) }
                 Divider()
                 Button("Folder Scripts…") { app.open(.folder(f.id)) }
-                Button("Run folder") { app.open(.runner(f.id)) }
+                if flags.on(.runner) { Button("Run folder") { app.open(.runner(f.id)) } }
                 Divider()
                 Button("Rename") { app.renaming = f.id }
                 Button("Duplicate") { app.duplicateItem(f.id) }
@@ -182,11 +191,25 @@ struct CollectionsTree: View {
             .dropDestination(for: String.self) { ids, _ in drop(ids, collection: collection, folder: f.id) } isTargeted: { dropTarget = $0 ? f.id : (dropTarget == f.id ? nil : dropTarget) }
     }
 
+    /// A saved example under its request: opens read-only.
+    private func exampleRow(_ e: ResponseExample, depth: Int) -> some View {
+        TreeRow(id: e.id, depth: depth, name: e.name, icon: "doc.text", iconColor: Brand.status(e.status),
+                expandable: false, expanded: false, selected: isSelected(.example(e.id)), dropTarget: false,
+                onToggle: {}, onOpen: { app.openExample(e.id) })
+            .help("Example · \(e.status)")
+            .contextMenu {
+                Button("Open") { app.openExample(e.id) }
+                Divider()
+                Button("Rename") { app.renaming = e.id }
+                Button("Delete", role: .destructive) { app.deleteExample(e.id) }
+            }
+    }
+
     private func requestRow(_ r: SavedRequest, collection: UUID, depth: Int) -> some View {
         let selected = app.tab(app.selectedId)?.source?.requestId == r.id
-        return TreeRow(id: r.id, depth: depth, name: r.name, method: r.spec.method, expandable: false, expanded: false,
-                       selected: selected, dropTarget: false,
-                       onToggle: {}, onOpen: { app.open(request: r.id, in: collection) })
+        return TreeRow(id: r.id, depth: depth, name: r.name, method: r.spec.method, expandable: !r.examples.isEmpty && flags.on(.examples),
+                       expanded: expanded.contains(r.id), selected: selected, dropTarget: false,
+                       onToggle: { toggle(r.id) }, onOpen: { app.open(request: r.id, in: collection) })
             .draggable(r.id.uuidString)
             .contextMenu {
                 Button("Open") { app.open(request: r.id, in: collection) }
@@ -332,6 +355,7 @@ struct EnvironmentsList: View {
                             app.workspace.activeEnvironmentId = app.workspace.activeEnvironmentId == e.id ? nil : e.id
                         }
                         Button("Export (Postman)…") { ImportExport.export(e) }
+                        if Features.passwordExport { Button("Export with Password…") { ImportExport.exportLocked(e) } }
                         Divider()
                         Button("Rename") { app.renaming = e.id }
                         Button("Duplicate") { app.duplicateEnvironment(e.id) }

@@ -22,12 +22,18 @@ Log.enableFile()
 // Older versions wrote these with default permissions; tokens and secrets live here, so only the user may read them.
 SecureFile.tighten(WorkspaceStore.defaultDirectory)
 SecureFile.tighten(LogFile.defaultDirectory)
+// Online/Offline: Offline until the user picks Online; the choice is kept encrypted in the data folder.
+MainActor.assumeIsolated { NetworkModeController.shared = NetworkModeController(store: .app) }
 
 struct PostixApp: App {
     @StateObject private var model = AppModel()
     @AppStorage(Appearance.key) private var appearance = Appearance.system.rawValue
+    @AppStorage(Features.appLockKey) private var appLockFeature = false
+    @AppStorage(Feature.grpc.key) private var grpcFeature = true
+    @AppStorage(Feature.search.key) private var searchFeature = true
+    @AppStorage(Feature.certificatesProxy.key) private var certsFeature = true
 
-    init() { BracketWrap.install(); VariableHover.install() }
+    init() { BracketWrap.install(); VariableHover.install(); SetAsVariableMenu.install() }
 
     var body: some Scene {
         Window("Postix", id: "main") {
@@ -46,9 +52,20 @@ struct PostixApp: App {
             CommandGroup(after: .newItem) {
                 Button("New Collection") { model.newCollection() }.keyboardShortcut("n", modifiers: [.command, .shift])
                 Button("New Environment") { model.newEnvironment() }
+                Button("New HTTP Request") { model.addTab() }
+                    .keyboardShortcut("t", modifiers: .command)
+                if grpcFeature {
+                    Button("New gRPC Request") { model.newGrpcTab() }
+                        .keyboardShortcut("g", modifiers: [.command, .shift])
+                }
                 Divider()
                 Button("Close Tab") { model.requestClose(model.selectedId) }
                 .keyboardShortcut("w", modifiers: .command)
+                if searchFeature {
+                    Divider()
+                    Button("Search Everything…") { model.searchOpen.toggle() }
+                    .keyboardShortcut("k", modifiers: .command)
+                }
             }
             CommandGroup(after: .toolbar) {
                 Picker("Appearance", selection: Binding(get: { appearance }, set: { v in
@@ -58,12 +75,31 @@ struct PostixApp: App {
                     ForEach(Appearance.allCases) { a in Text(a.title).tag(a.rawValue) }
                 }
             }
+            CommandGroup(after: .appSettings) {
+                if appLockFeature {
+                    Toggle("Lock Postix with \(AppLock.biometryName)", isOn: Binding(get: { AppLock.enabled }, set: { AppLock.setEnabled($0, app: model) }))
+                    Button("Lock Now") { model.lock() }
+                        .keyboardShortcut("l", modifiers: [.command, .control])
+                        .disabled(!AppLock.enabled)
+                }
+            }
             CommandGroup(after: .help) {
                 Button("Show Log File in Finder") {
                     if let f = Log.file {
                         f.flush()
                         NSWorkspace.shared.activateFileViewerSelecting([f.current])
                     }
+                }
+            }
+        }
+        Settings {
+            TabView {
+                FeaturesView()
+                    .environmentObject(model)
+                    .tabItem { Label("Features", systemImage: "switch.2") }
+                if certsFeature {
+                    NetworkSettingsView()
+                        .tabItem { Label("Certificates & Proxy", systemImage: "network.badge.shield.half.filled") }
                 }
             }
         }

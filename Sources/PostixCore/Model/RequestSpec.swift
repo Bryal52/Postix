@@ -15,7 +15,7 @@ public struct KV: Codable, Equatable, Identifiable, Sendable {
 }
 
 public enum AuthType: String, Codable, CaseIterable, Sendable {
-    case none, bearer, basic, apiKey
+    case none, bearer, basic, apiKey, oauth2, digest, awsV4, jwt, ntlm
 
     public var title: String {
         switch self {
@@ -23,6 +23,24 @@ public enum AuthType: String, Codable, CaseIterable, Sendable {
         case .bearer: return "Bearer Token"
         case .basic: return "Basic Auth"
         case .apiKey: return "API Key"
+        case .oauth2: return "OAuth 2.0"
+        case .digest: return "Digest Auth"
+        case .awsV4: return "AWS Signature"
+        case .jwt: return "JWT Bearer"
+        case .ntlm: return "NTLM Authentication"
+        }
+    }
+}
+
+/// How an OAuth 2.0 token is obtained.
+public enum OAuthGrant: String, Codable, CaseIterable, Sendable {
+    case authorizationCode, clientCredentials, password
+
+    public var title: String {
+        switch self {
+        case .authorizationCode: return "Authorization Code"
+        case .clientCredentials: return "Client Credentials"
+        case .password: return "Password Credentials"
         }
     }
 }
@@ -30,13 +48,129 @@ public enum AuthType: String, Codable, CaseIterable, Sendable {
 public struct RequestAuth: Codable, Equatable, Sendable {
     public var type = AuthType.none
     public var token = ""
+    /// Basic, Digest and the OAuth 2.0 password grant.
     public var username = ""
     public var password = ""
     public var apiKey = ""
     public var apiValue = ""
     /// API Key goes into a header (true) or the query string (false).
     public var apiInHeader = true
+
+    // OAuth 2.0 (the token itself is kept apart, encrypted: OAuthTokenStore)
+    public var oauthGrant = OAuthGrant.authorizationCode
+    public var oauthAuthURL = ""
+    public var oauthTokenURL = ""
+    public var oauthCallbackURL = OAuth2.defaultCallback
+    public var oauthClientId = ""
+    public var oauthClientSecret = ""
+    public var oauthScope = ""
+    /// PKCE (S256) for the authorization code grant.
+    public var oauthPKCE = true
+    /// Client id and secret as a Basic Auth header (true) or in the request body (false).
+    public var oauthClientAuthHeader = true
+    public var oauthHeaderPrefix = "Bearer"
+    /// Get or refresh the token by itself on Send when it is missing or expired (client credentials, password, refresh token).
+    public var oauthAutoRefresh = true
+
+    // AWS Signature v4
+    public var awsAccessKey = ""
+    public var awsSecretKey = ""
+    public var awsRegion = "us-east-1"
+    public var awsService = "execute-api"
+    public var awsSessionToken = ""
+
+    // JWT Bearer: a token signed on Send
+    public var jwtAlgorithm = JWTAlgorithm.hs256
+    /// HMAC secret (HS*).
+    public var jwtSecret = ""
+    public var jwtSecretBase64 = false
+    /// PEM private key (RS*, PS*, ES*): PKCS#1, PKCS#8 or SEC1.
+    public var jwtPrivateKey = ""
+    public var jwtPayload = "{\n  \"sub\": \"1234567890\"\n}"
+    /// Extra JOSE header fields (JSON object), e.g. {"kid": "key-1"}.
+    public var jwtHeader = "{}"
+    /// The token goes into a header (true) or the query string (false).
+    public var jwtInHeader = true
+    public var jwtHeaderPrefix = "Bearer"
+    public var jwtQueryKey = "token"
+    /// Add "iat" (now) to the payload unless it has one.
+    public var jwtAddIat = true
+
+    // NTLM (username and password above)
+    public var ntlmDomain = ""
+    public var ntlmWorkstation = ""
+
     public init() {}
+
+    private enum K: String, CodingKey {
+        case type, token, username, password, apiKey, apiValue, apiInHeader
+        case oauthGrant, oauthAuthURL, oauthTokenURL, oauthCallbackURL, oauthClientId, oauthClientSecret, oauthScope
+        case oauthPKCE, oauthClientAuthHeader, oauthHeaderPrefix, oauthAutoRefresh
+        case awsAccessKey, awsSecretKey, awsRegion, awsService, awsSessionToken
+        case jwtAlgorithm, jwtSecret, jwtSecretBase64, jwtPrivateKey, jwtPayload, jwtHeader, jwtInHeader, jwtHeaderPrefix, jwtQueryKey, jwtAddIat
+        case ntlmDomain, ntlmWorkstation
+    }
+
+    /// Files from older versions lack the newer fields; an unknown auth type (from a newer version) reads as none.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: K.self)
+        func s(_ k: K, _ d: String = "") -> String { (try? c.decodeIfPresent(String.self, forKey: k)) ?? nil ?? d }
+        func b(_ k: K, _ d: Bool) -> Bool { (try? c.decodeIfPresent(Bool.self, forKey: k)) ?? nil ?? d }
+        type = AuthType(rawValue: s(.type, "none")) ?? .none
+        token = s(.token); username = s(.username); password = s(.password)
+        apiKey = s(.apiKey); apiValue = s(.apiValue); apiInHeader = b(.apiInHeader, true)
+        oauthGrant = OAuthGrant(rawValue: s(.oauthGrant)) ?? .authorizationCode
+        oauthAuthURL = s(.oauthAuthURL); oauthTokenURL = s(.oauthTokenURL); oauthCallbackURL = s(.oauthCallbackURL, OAuth2.defaultCallback)
+        oauthClientId = s(.oauthClientId); oauthClientSecret = s(.oauthClientSecret); oauthScope = s(.oauthScope)
+        oauthPKCE = b(.oauthPKCE, true); oauthClientAuthHeader = b(.oauthClientAuthHeader, true)
+        oauthHeaderPrefix = s(.oauthHeaderPrefix, "Bearer"); oauthAutoRefresh = b(.oauthAutoRefresh, true)
+        awsAccessKey = s(.awsAccessKey); awsSecretKey = s(.awsSecretKey); awsRegion = s(.awsRegion, "us-east-1")
+        awsService = s(.awsService, "execute-api"); awsSessionToken = s(.awsSessionToken)
+        let fresh = RequestAuth()
+        jwtAlgorithm = JWTAlgorithm(rawValue: s(.jwtAlgorithm)) ?? .hs256
+        jwtSecret = s(.jwtSecret); jwtSecretBase64 = b(.jwtSecretBase64, false); jwtPrivateKey = s(.jwtPrivateKey)
+        jwtPayload = s(.jwtPayload, fresh.jwtPayload); jwtHeader = s(.jwtHeader, "{}")
+        jwtInHeader = b(.jwtInHeader, true); jwtHeaderPrefix = s(.jwtHeaderPrefix, "Bearer"); jwtQueryKey = s(.jwtQueryKey, "token")
+        jwtAddIat = b(.jwtAddIat, true)
+        ntlmDomain = s(.ntlmDomain); ntlmWorkstation = s(.ntlmWorkstation)
+    }
+
+    /// Only the fields the auth type uses are written, so a saved request stays small.
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: K.self)
+        try c.encode(type.rawValue, forKey: .type)
+        switch type {
+        case .none: break
+        case .bearer: try c.encode(token, forKey: .token)
+        case .basic, .digest: try c.encode(username, forKey: .username); try c.encode(password, forKey: .password)
+        case .apiKey: try c.encode(apiKey, forKey: .apiKey); try c.encode(apiValue, forKey: .apiValue); try c.encode(apiInHeader, forKey: .apiInHeader)
+        case .oauth2:
+            try c.encode(oauthGrant.rawValue, forKey: .oauthGrant)
+            try c.encode(oauthAuthURL, forKey: .oauthAuthURL); try c.encode(oauthTokenURL, forKey: .oauthTokenURL)
+            try c.encode(oauthCallbackURL, forKey: .oauthCallbackURL); try c.encode(oauthClientId, forKey: .oauthClientId)
+            try c.encode(oauthClientSecret, forKey: .oauthClientSecret); try c.encode(oauthScope, forKey: .oauthScope)
+            try c.encode(oauthPKCE, forKey: .oauthPKCE); try c.encode(oauthClientAuthHeader, forKey: .oauthClientAuthHeader)
+            try c.encode(oauthHeaderPrefix, forKey: .oauthHeaderPrefix); try c.encode(oauthAutoRefresh, forKey: .oauthAutoRefresh)
+            if oauthGrant == .password { try c.encode(username, forKey: .username); try c.encode(password, forKey: .password) }
+        case .awsV4:
+            try c.encode(awsAccessKey, forKey: .awsAccessKey); try c.encode(awsSecretKey, forKey: .awsSecretKey)
+            try c.encode(awsRegion, forKey: .awsRegion); try c.encode(awsService, forKey: .awsService)
+            try c.encode(awsSessionToken, forKey: .awsSessionToken)
+        case .jwt:
+            try c.encode(jwtAlgorithm.rawValue, forKey: .jwtAlgorithm)
+            if jwtAlgorithm.usesSecret {
+                try c.encode(jwtSecret, forKey: .jwtSecret); try c.encode(jwtSecretBase64, forKey: .jwtSecretBase64)
+            } else {
+                try c.encode(jwtPrivateKey, forKey: .jwtPrivateKey)
+            }
+            try c.encode(jwtPayload, forKey: .jwtPayload); try c.encode(jwtHeader, forKey: .jwtHeader)
+            try c.encode(jwtInHeader, forKey: .jwtInHeader); try c.encode(jwtHeaderPrefix, forKey: .jwtHeaderPrefix)
+            try c.encode(jwtQueryKey, forKey: .jwtQueryKey); try c.encode(jwtAddIat, forKey: .jwtAddIat)
+        case .ntlm:
+            try c.encode(username, forKey: .username); try c.encode(password, forKey: .password)
+            try c.encode(ntlmDomain, forKey: .ntlmDomain); try c.encode(ntlmWorkstation, forKey: .ntlmWorkstation)
+        }
+    }
 }
 
 public enum BodyMode: String, Codable, CaseIterable, Sendable {
@@ -106,8 +240,12 @@ public struct RequestSpec: Codable, Equatable, Sendable {
     public var auth = RequestAuth()
     public var body = RequestBody()
     public var settings = RequestSettings()
+    /// Set for gRPC requests (method shows "GRPC"); nil for HTTP.
+    public var grpc: GrpcSpec?
 
     public init() {}
+
+    public var isGrpc: Bool { grpc != nil }
 
     public static let methods = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
 
@@ -239,6 +377,7 @@ public struct RequestSpec: Codable, Equatable, Sendable {
         case .none: break
         case .bearer: if !has("Authorization") { hs.append(Header("Authorization", "Bearer \(auth.token)")) }
         case .basic: basic = "\(auth.username):\(auth.password)"
+        case .oauth2, .digest, .awsV4, .jwt, .ntlm: break   // added after {{variables}} are filled: RequestRunner + AuthSchemes
         case .apiKey:
             let key = auth.apiKey.trimmingCharacters(in: .whitespaces)
             if !key.isEmpty {
@@ -319,6 +458,20 @@ public struct RequestSpec: Codable, Equatable, Sendable {
         case .basic: lines.append("-u " + Self.quote("\(auth.username):\(auth.password)"))
         case .apiKey:
             if auth.apiInHeader, !auth.apiKey.isEmpty { lines.append("-H " + Self.quote("\(auth.apiKey): \(auth.apiValue)")) }
+        case .digest: lines.append("--digest -u " + Self.quote("\(auth.username):\(auth.password)"))
+        case .awsV4:
+            lines.append("--aws-sigv4 " + Self.quote("aws:amz:\(auth.awsRegion):\(auth.awsService)"))
+            lines.append("-u " + Self.quote("\(auth.awsAccessKey):\(auth.awsSecretKey)"))
+            if !auth.awsSessionToken.isEmpty { lines.append("-H " + Self.quote("X-Amz-Security-Token: \(auth.awsSessionToken)")) }
+        case .oauth2: lines.append("-H " + Self.quote("Authorization: \(auth.oauthHeaderPrefix) <OAuth 2.0 token>"))
+        case .jwt:
+            if auth.jwtInHeader {
+                let p = auth.jwtHeaderPrefix.trimmingCharacters(in: .whitespaces)
+                lines.append("-H " + Self.quote("Authorization: \(p.isEmpty ? "" : p + " ")<JWT signed on Send>"))
+            }
+        case .ntlm:
+            let d = auth.ntlmDomain.trimmingCharacters(in: .whitespaces)
+            lines.append("--ntlm -u " + Self.quote("\(d.isEmpty ? "" : d + "\\")\(auth.username):\(auth.password)"))
         }
         func hasHeader(_ n: String) -> Bool { headers.contains { $0.enabled && $0.key.caseInsensitiveCompare(n) == .orderedSame } }
         switch body.mode {

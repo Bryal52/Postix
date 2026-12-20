@@ -26,6 +26,14 @@ struct CodeEditor: NSViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     /// Layer colours don't follow the appearance by themselves: resolve the border for the current one.
+    /// Big texts lay out only what is on screen, so multi-megabyte bodies open and scroll without a pause.
+    /// Small ones lay out whole: with partial layout the line-number ruler could keep re-measuring a text
+    /// whose estimated height flips between two values, redrawing forever.
+    static func layoutMode(_ tv: NSTextView, length: Int) {
+        let partial = length > 100_000
+        if tv.layoutManager?.allowsNonContiguousLayout != partial { tv.layoutManager?.allowsNonContiguousLayout = partial }
+    }
+
     static func paintBorder(_ scroll: NSScrollView) {
         scroll.effectiveAppearance.performAsCurrentDrawingAppearance {
             scroll.layer?.borderColor = Palette.nsBorder.cgColor
@@ -38,8 +46,7 @@ struct CodeEditor: NSViewRepresentable {
         let scroll = NSScrollView()
         scroll.documentView = tv
         tv.isRichText = false
-        // Lay out only what is on screen: multi-megabyte bodies open and scroll without a pause.
-        tv.layoutManager?.allowsNonContiguousLayout = true
+        Self.layoutMode(tv, length: (text as NSString).length)
         tv.importsGraphics = false
         tv.allowsUndo = true
         tv.usesFindBar = true
@@ -58,6 +65,7 @@ struct CodeEditor: NSViewRepresentable {
         tv.textContainerInset = NSSize(width: 6, height: 6)
         tv.delegate = context.coordinator
         tv.string = text
+        context.coordinator.synced = text
         tv.isEditable = editable
         context.coordinator.highlight(tv)
         scroll.hasVerticalScroller = true
@@ -87,7 +95,11 @@ struct CodeEditor: NSViewRepresentable {
         Self.paintBorder(scroll)
         guard let tv = scroll.documentView as? NSTextView else { return }
         tv.isEditable = editable
-        if tv.string != text { tv.string = text; c.highlight(tv); c.folding.textChanged() }
+        // `text` is usually the very string last applied or typed: Swift compares that in O(1), while
+        // `tv.string != text` read the whole text view back — 5 MB on every SwiftUI update with a big response open.
+        let stale = text != c.synced && tv.string != text
+        c.synced = text
+        if stale { Self.layoutMode(tv, length: (text as NSString).length); tv.string = text; c.highlight(tv); c.folding.textChanged() }
         else if c.highlightedLanguage != language { c.highlight(tv); c.folding.enabled = folding }
         else if c.markedError != errorOffset { c.highlight(tv) }
         if let req = insertRequest, req != c.lastInsert {
@@ -109,6 +121,8 @@ struct CodeEditor: NSViewRepresentable {
         var lastInsert: InsertRequest?
         var highlightedLanguage: CodeLanguage?
         var markedError: Int?
+        /// The text the view holds as far as SwiftUI knows: last applied or last typed.
+        var synced: String?
         var pendingHighlight: DispatchWorkItem?
         let folding = FoldingController()
         private var label: NSTextField?
@@ -151,7 +165,9 @@ struct CodeEditor: NSViewRepresentable {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
             }
             folding.textChanged()
-            parent.text = tv.string
+            let typed = tv.string
+            synced = typed
+            parent.text = typed
             placeholder(in: tv)
         }
 

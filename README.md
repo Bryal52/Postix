@@ -1,4 +1,35 @@
-# Postix — a Postman-like app for macOS
+# Postix — a Postman-like app for macOS and Windows
+
+## Features (1.2.0)
+
+Mac and Windows have the same features unless noted.
+
+**Requests**
+- HTTP: methods, URL with `{{variables}}`, Params, Headers, Body (raw JSON/XML/text, form-data, x-www-form-urlencoded, binary, GraphQL), Settings (timeout, redirects, SSL). Paste a curl command into the URL.
+- **gRPC**: "+" → gRPC Request (⇧⌘G / Ctrl+Shift+G). Unary, server, client and bidirectional streaming over HTTP/2 (plaintext h2c or TLS). Types from server reflection (v1 / v1alpha), a `.proto` file (with import folders) or a descriptor set. JSON messages with an "Example Message" button, metadata, deadline, self-signed TLS option, trailers and status. Saved in collections; kept through Postman export under `postixGrpc`.
+- Authorization: Bearer, Basic, API Key, OAuth 2.0 (Authorization Code + PKCE, Client Credentials, Password; auto refresh), Digest, AWS Signature v4, **JWT Bearer** (HS/RS/PS/ES, signed on Send), **NTLM** (NTLMv2).
+- Generate Code: cURL, Java (OkHttp, HttpClient, RestAssured), Python, JavaScript fetch, Node.js axios, Go, C#, Swift, raw HTTP.
+- Scripts: `pm.*` as in Postman — tests, variables, `pm.sendRequest`, `pm.cookies` and `pm.cookies.jar()`, `pm.iterationData`, `xml2Json`, `pm.visualizer.set`.
+
+**Responses**
+- Body (Pretty JSON/XML with folding and line numbers, Raw), Headers, Cookies, Test Results, Console; arrival time and a duration coloured from green to red.
+- **Visualizer**: the Visualize tab shows a `pm.visualizer.set(template, data)` page (Handlebars-style templates).
+- **Compare with…**: "was / now" against the tab's previous response, a saved example or history — JSON field by field, by lines, and headers.
+- **Examples**: "Save as Example…"; examples show under their request and open read-only.
+
+**Collections and tools**
+- Collections, folders, environments, Globals, history, Chrome-style tabs and groups, Flows (Mac).
+- **Search everything** (⌘K / Ctrl+K): requests, folders, environments (variable names only), flows, history and response bodies.
+- **Mock server**: right-click a collection → Start Mock Server; answers on `127.0.0.1` with the saved examples.
+- **Collection Runner** with **data files** (CSV or JSON): one iteration per row, `{{column}}` and `pm.iterationData`.
+- **Documentation**: right-click a collection → Export Documentation (HTML) — one offline page with search, code samples and examples; secrets never included. Requests have a Docs tab (Markdown).
+- Import: Postman v2.1 collections and environments, curl, OpenAPI 3 / Swagger 2 (JSON or YAML), Insomnia, HAR.
+- Cookie jar kept between requests.
+
+**Network and privacy**
+- **Online / Offline** (top right): Offline by default — only localhost and the local network are reachable; a blocked request says so and offers "Switch to Online and send". The choice is saved encrypted.
+- **Certificates & Proxy** (Settings): client certificates (mTLS) per host, system / no / custom proxy with a bypass list. Passwords in the Keychain (Mac) or DPAPI (Windows).
+- Settings → Features: every feature above has its own switch (all on by default; turning one off hides it and stops its work, your data stays). Off by default: encrypt all data files, export with a password, lock with Touch ID / Windows Hello.
 
 ## The app
 
@@ -27,7 +58,8 @@
 `windows/Postix.Windows` is the Windows version (.NET 10 + Avalonia, scripts in Jint): collections, environments and
 Globals (Secret values encrypted with DPAPI for your Windows user), history (encrypted), tabs, Params / Authorization /
 Headers / Body / Scripts / Settings, curl paste and export, Postman import and export, the collection runner, the
-response's arrival time and coloured duration, and the "Report a bug" button. Flows are Mac-only for now.
+response's arrival time and coloured duration, the "Report a bug" button and every feature listed above.
+Flows are Mac-only for now. The Visualize tab uses Microsoft Edge WebView2 (built into Windows 10/11).
 
 - Download `Postix-<version>-Setup.exe` (or the portable `.zip`) from the release.
 - Data lives in `%APPDATA%\Postix`, logs in `%APPDATA%\Postix\Logs`.
@@ -56,7 +88,8 @@ A screenshot of the window can be saved to Downloads to drag into the issue.
 - Copied curl is safe to paste into a shell: odd methods are quoted, text form fields go as `--form-string` (with `-F` a value `@/path` would upload that file), a URL starting with `-` goes after `--url`.
 - Values of Secret rows (environments and Globals) live in the macOS Keychain (service `com.umid.postix.secrets`); the JSON keeps the row with an empty value. Older files are moved on launch. If the Keychain refuses a value, it stays in the file, so nothing is lost. Deleting a row or an environment removes its Keychain item.
 - History (requests as sent, real tokens included) is encrypted with AES-GCM; the key is in the Keychain. A history that can't be decrypted is moved aside as `history-unreadable-*.bin`, never erased.
-- Not encrypted: collections and tabs (they hold `{{variables}}`, plus whatever you type into Auth fields directly: prefer a Secret variable there). Exported environments contain secret values, as in Postman.
+- Collections, environments, flows and tabs are encrypted too when Settings → Features → "Encrypt data files" is on; the Online/Offline choice and the cookie jar are always encrypted. Exported environments contain secret values, as in Postman — use "Export with Password" to share them.
+- Offline by default: nothing leaves the computer except to localhost and the local network until you switch to Online.
 
 ## Checks
 

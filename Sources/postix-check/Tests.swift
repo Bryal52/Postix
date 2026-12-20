@@ -364,6 +364,14 @@ enum Tests {
     }
 
     static func variableHintTests() {
+        // "Set as Variable": the name comes from what stands before the selected value
+        expect(VariableHint.suggestName(before: "{\n  \"cardId\": \"") == "cardId", "suggest: JSON string value")
+        expect(VariableHint.suggestName(before: "{\"amount\": ") == "amount", "suggest: JSON number value")
+        expect(VariableHint.suggestName(before: "https://x.io/pay?id=1&amount=") == "amount", "suggest: query parameter")
+        expect(VariableHint.suggestName(before: "X-Request-Id: ") == "X-Request-Id", "suggest: header line")
+        expect(VariableHint.suggestName(before: "https://x.io/") == "", "suggest: nothing to go by")
+        expect(VariableHint.validName("  token ") == "token" && VariableHint.validName("{{x}}") == nil && VariableHint.validName(" ") == nil
+               && VariableHint.validName("$guid") == nil, "variable names: trimmed; braces, empty and $ refused")
         let url = "https://{{base}}/u/{{ id }}?t={{$guid}}"
         expect(VariableHint.token(at: 9, in: url)?.name == "base" && VariableHint.token(at: 8, in: url)?.name == "base", "token under the cursor, braces included")
         expect(VariableHint.token(at: 16, in: url) == nil, "no token between variables")
@@ -496,7 +504,18 @@ enum Tests {
         securityTests()
         keychainTests()
         bugReportTests()
+        searchDiffTests()
+        networkModeTests()
+        grpcTests()
+        saveCacheTests()
+        featureFlagTests()
+        encryptionTests()
+        featureTests()
+        visualizerTests()
         flowTests()
+        exampleTests()
+        authMoreTests()
+        docsTests()
         print(failures == 0 ? "selftest: OK" : "selftest: \(failures) failure(s)")
         return failures == 0 ? 0 : 1
     }

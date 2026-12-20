@@ -525,6 +525,7 @@ private struct StepEditor: View {
         case .body: BodySection(body_: $tab.request.body, editable: true)
         case .scripts: ScriptsSection(scripts: $tab.scripts, pane_: $tab.scriptPane)
         case .settings: SettingsSection(settings: $tab.request.settings)
+        case .docs: EmptyView()
         }
     }
 

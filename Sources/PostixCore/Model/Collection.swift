@@ -16,8 +16,35 @@ public struct SavedRequest: Codable, Equatable, Identifiable, Sendable {
     public var name: String
     public var spec: RequestSpec
     public var scripts = Scripts()
+    /// Saved responses (Postman's Examples).
+    public var examples: [ResponseExample] = []
+    /// Markdown shown in the collection's documentation.
+    public var description = ""
     public init(name: String, spec: RequestSpec, scripts: Scripts = Scripts()) {
         self.name = name; self.spec = spec; self.scripts = scripts
+    }
+
+    private enum CodingKeys: String, CodingKey { case id, name, spec, scripts, examples, description }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        spec = try c.decode(RequestSpec.self, forKey: .spec)
+        scripts = try c.decodeIfPresent(Scripts.self, forKey: .scripts) ?? Scripts()
+        // Files written before examples existed have no key.
+        examples = try c.decodeIfPresent([ResponseExample].self, forKey: .examples) ?? []
+        description = try c.decodeIfPresent(String.self, forKey: .description) ?? ""
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(name, forKey: .name)
+        try c.encode(spec, forKey: .spec)
+        try c.encode(scripts, forKey: .scripts)
+        if !examples.isEmpty { try c.encode(examples, forKey: .examples) }
+        if !description.isEmpty { try c.encode(description, forKey: .description) }
     }
 }
 
@@ -26,8 +53,31 @@ public struct Folder: Codable, Equatable, Identifiable, Sendable {
     public var name: String
     public var scripts = Scripts()
     public var items: [CollectionItem] = []
+    /// Markdown shown in the collection's documentation.
+    public var description = ""
     public init(name: String, scripts: Scripts = Scripts(), items: [CollectionItem] = []) {
         self.name = name; self.scripts = scripts; self.items = items
+    }
+
+    private enum CodingKeys: String, CodingKey { case id, name, scripts, items, description }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        scripts = try c.decode(Scripts.self, forKey: .scripts)
+        items = try c.decode([CollectionItem].self, forKey: .items)
+        // Files written before documentation existed have no key.
+        description = try c.decodeIfPresent(String.self, forKey: .description) ?? ""
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(name, forKey: .name)
+        try c.encode(scripts, forKey: .scripts)
+        try c.encode(items, forKey: .items)
+        if !description.isEmpty { try c.encode(description, forKey: .description) }
     }
 }
 
@@ -57,9 +107,34 @@ public struct RequestCollection: Codable, Equatable, Identifiable, Sendable {
     public var variables: [KV] = []
     public var scripts = Scripts()
     public var items: [CollectionItem] = []
+    /// Markdown shown at the top of the collection's documentation.
+    public var description = ""
 
     public init(name: String, variables: [KV] = [], scripts: Scripts = Scripts(), items: [CollectionItem] = []) {
         self.name = name; self.variables = variables; self.scripts = scripts; self.items = items
+    }
+
+    private enum CodingKeys: String, CodingKey { case id, name, variables, scripts, items, description }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        variables = try c.decode([KV].self, forKey: .variables)
+        scripts = try c.decode(Scripts.self, forKey: .scripts)
+        items = try c.decode([CollectionItem].self, forKey: .items)
+        // Files written before documentation existed have no key.
+        description = try c.decodeIfPresent(String.self, forKey: .description) ?? ""
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(name, forKey: .name)
+        try c.encode(variables, forKey: .variables)
+        try c.encode(scripts, forKey: .scripts)
+        try c.encode(items, forKey: .items)
+        if !description.isEmpty { try c.encode(description, forKey: .description) }
     }
 
     /// Where a request sits: the folders above it, outermost first.

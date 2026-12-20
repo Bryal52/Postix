@@ -52,15 +52,51 @@ final class AppModel: ObservableObject {
     @Published var quickLookShown = false
     /// Tab asking where to save (⌘S on a request that isn't in a collection).
     @Published var saveAsTab: UUID?
+    /// ⌘K search over everything.
+    @Published var searchOpen = false
+    /// The tab whose response is being compared (Compare with…).
+    @Published var compareTab: UUID?
+    /// The response a tab showed before its latest one, to compare with.
+    var previousExecutions: [UUID: Execution] = [:]
     /// The "Report a bug" window.
     @Published var bugReportOpen = false
+    /// The window shows nothing until Touch ID / the Mac password (AppLock).
+    @Published var locked = false
+    @Published var lockMessage: String?
+
+    func lock() {
+        guard AppLock.enabled || isPreview, !locked else { return }
+        locked = true
+        lockMessage = nil
+        saveAsTab = nil; bugReportOpen = false; quickLookShown = false; searchOpen = false; compareTab = nil
+        Log.info("app", "Locked")
+    }
+
+    /// Settings → Features → "Encrypt data files": every file is rewritten at once in the new form.
+    func setEncryptFiles(_ on: Bool) {
+        UserDefaults.standard.set(on, forKey: Features.encryptFilesKey)
+        guard workspaceStore != nil else { return }
+        workspaceSave?.cancel(); tabsSave?.cancel()
+        let store = WorkspaceStore()
+        _ = io.sync { store.load() }   // reads both forms; rewrites anything not in the chosen one
+        workspaceStore = store
+        let ws = workspace, file = TabsFile(tabs: tabs, selected: selectedId, groups: groups)
+        io.async {
+            do { try store.save(ws); try TabStore.save(file) } catch { Log.error("store", "Could not rewrite the data files: \(error.localizedDescription)") }
+            Log.info("store", on ? "Data files encrypted (Settings)" : "Data files written plain (Settings)")
+        }
+    }
+
+    func unlock() { locked = false; lockMessage = nil; Log.info("app", "Unlocked") }
     /// The last issue link made (for the UI check; the real app opens it in the browser).
     var lastBugReportURL: URL?
     /// A window for checks and previews: never opens the browser or touches the user's files.
     var isPreview: Bool { workspaceStore == nil }
+    /// Cookies kept between requests (pm.cookies, the Cookie header). Previews and checks get their own, in memory.
+    lazy var cookieJar: CookieJar = isPreview ? CookieJar() : .app
 
     let transport: HTTPTransport
-    private let workspaceStore: WorkspaceStore?
+    private var workspaceStore: WorkspaceStore?
     private let historyStore: HistoryStore?
     private var tasks: [UUID: (token: UUID, task: Task<Void, Never>)] = [:]
     /// Collection Runner state per runner tab (survives switching tabs).
@@ -79,6 +115,8 @@ final class AppModel: ObservableObject {
         let ws = WorkspaceStore()
         workspaceStore = ws
         historyStore = HistoryStore.app()
+        // OAuth 2.0 tokens: their own file, always encrypted with the app's Keychain key.
+        OAuthTokenStore.shared = OAuthTokenStore(file: WorkspaceStore.defaultDirectory.appendingPathComponent("oauth-tokens.bin"), key: DataKey.app)
         let (loaded, problems) = ws.load()
         workspace = loaded
         self.problems = problems
@@ -88,6 +126,7 @@ final class AppModel: ObservableObject {
         // History is read in the background: the window opens at once, sends made meanwhile go on top of it.
         history = []
         historyLoaded = false
+        if AppLock.enabled { locked = true }
         let tabsFile = TabStore.load()
         if let f = tabsFile, !f.tabs.isEmpty {
             tabs = f.tabs
@@ -99,6 +138,7 @@ final class AppModel: ObservableObject {
         }
         if workspace.collections.isEmpty && workspace.environments.isEmpty && tabsFile == nil { addStarterContent() }
         renameRussianStarter()
+        AppLock.watch(self)
         if let store = historyStore {
             io.async { [weak self] in
                 let loaded = store.load()
@@ -167,6 +207,46 @@ final class AppModel: ObservableObject {
     // MARK: Sending
 
     /// Sends a request tab: environment → collection → folders → this tab's scripts, then {{variables}}.
+    /// The variables Send sees for a tab: globals, the active environment, the tab's collection.
+    func variableStore(for tab: RequestTab?) -> VariableStore {
+        let store = VariableStore()
+        store.replaceAll(.globals, workspace.globalValues)
+        if let env = workspace.activeEnvironment { store.replaceAll(.environment, env.dictionary) }
+        if let s = tab?.source, let c = workspace.collections.first(where: { $0.id == s.collectionId }) { store.replaceAll(.collection, c.variableValues) }
+        return store
+    }
+
+    // MARK: OAuth 2.0
+
+    /// The auth settings of the selected tab with {{variables}} filled in.
+    func resolvedAuth(_ auth: RequestAuth) -> RequestAuth {
+        let store = variableStore(for: tab(selectedId))
+        return OAuth2.resolved(auth) { store.replaceIn($0) }
+    }
+
+    func oauthToken(_ auth: RequestAuth) -> OAuthToken? { OAuthTokenStore.shared.token(for: OAuth2.tokenKey(resolvedAuth(auth))) }
+
+    func clearOAuthToken(_ auth: RequestAuth) {
+        OAuthTokenStore.shared.set(nil, for: OAuth2.tokenKey(resolvedAuth(auth)))
+        objectWillChange.send()
+        Log.info("oauth", "Token cleared")
+    }
+
+    /// "Get New Access Token": the browser for the authorization code grant, a direct request for the others.
+    func getNewAccessToken(_ auth: RequestAuth) async throws -> OAuthToken {
+        let a = resolvedAuth(auth)
+        let insecure = tab(selectedId).map { !$0.spec.settings.verifySSL } ?? false
+        let t: OAuthToken
+        if a.oauthGrant == .authorizationCode {
+            let code = try await OAuthBrowser.signIn(a)
+            t = try await OAuth2.fetch(a, .grant(code: code.code, verifier: code.verifier), transport: transport, store: .shared, insecure: insecure)
+        } else {
+            t = try await OAuth2.fetch(a, .grant(code: nil, verifier: nil), transport: transport, store: .shared, insecure: insecure)
+        }
+        objectWillChange.send()
+        return t
+    }
+
     func send(_ tabId: UUID) {
         guard let tab = tab(tabId), tab.kind == .request else { return }
         cancel(tabId, report: false)
@@ -186,6 +266,7 @@ final class AppModel: ObservableObject {
         let input = RequestRunner.Input(spec: tab.spec, scripts: chain,
                                         context: .init(requestName: tab.name, environmentName: env?.name, location: location))
         let runner = RequestRunner(store: store, transport: transport)
+        runner.cookieJar = Feature.cookieJar.isOn ? cookieJar : nil   // off: the jar file is never read or written
         let token = UUID()
         runningTabs.insert(tabId)
         Log.debug("http", "Send \(tab.spec.method) \(Redact.url(tab.spec.url)) (\(location.joined(separator: " / ")), environment: \(env?.name ?? "none"))")
@@ -201,6 +282,7 @@ final class AppModel: ObservableObject {
         tasks[tabId] = nil
         Self.log(ex, name: tab.name)
         runningTabs.remove(tabId)
+        if Feature.compare.isOn, let old = executions[tabId], old.response != nil { previousExecutions[tabId] = old }
         executions[tabId] = ex
         // What scripts changed goes back into the tables.
         var ws = workspace
@@ -317,6 +399,8 @@ final class AppModel: ObservableObject {
         case .collection(let id): return workspace.collections.first { $0.id == id }?.name ?? "Collection"
         case .folder(let id): return workspace.collection(containing: id)?.item(id)?.name ?? "Folder"
         case .flow(let id): return workspace.flows.first { $0.id == id }?.name ?? "Flow"
+        case .example(let id): return workspace.example(id)?.example.name ?? "Example"
+        case .mock(let id): return "Mock · " + (workspace.collections.first { $0.id == id }?.name ?? "")
         case .runner(let id):
             let name = workspace.collections.first { $0.id == id }?.name ?? workspace.collection(containing: id)?.item(id)?.name ?? ""
             return "Runner · " + name
@@ -331,6 +415,8 @@ final class AppModel: ObservableObject {
         case .folder: return "folder"
         case .runner: return "play.circle"
         case .flow: return "point.3.connected.trianglepath.dotted"
+        case .example: return "text.bubble"
+        case .mock: return "server.rack"
         }
     }
 
@@ -346,6 +432,8 @@ final class AppModel: ObservableObject {
             case .folder(let id): return ws.collection(containing: id) == nil
             case .runner(let id): return !ws.collections.contains { $0.id == id } && ws.collection(containing: id) == nil
             case .flow(let id): return !ws.flows.contains { $0.id == id }
+            case .example(let id): return ws.example(id) == nil
+            case .mock(let id): return !ws.collections.contains { $0.id == id }
             }
         }
         for t in gone { closeTab(t.id) }
@@ -442,6 +530,7 @@ final class AppModel: ObservableObject {
         guard !n.isEmpty else { return }
         Log.debug("collections", "Rename → \"\(n)\"")
         if workspace.flows.contains(where: { $0.id == id }) { renameFlow(id, to: n); return }
+        if renameExample(id, to: n) { return }
         if let ci = workspace.collections.firstIndex(where: { $0.id == id }) { workspace.collections[ci].name = n; return }
         if let ei = workspace.environments.firstIndex(where: { $0.id == id }) { workspace.environments[ei].name = n; return }
         guard let ci = workspace.collections.firstIndex(where: { $0.item(id) != nil }) else { return }
@@ -464,7 +553,7 @@ final class AppModel: ObservableObject {
             c.name += " Copy"
             func fresh(_ it: CollectionItem) -> CollectionItem {
                 switch it {
-                case .request(var r): r.id = UUID(); return .request(r)
+                case .request(var r): r.id = UUID(); r.examples = r.examples.map { var e = $0; e.id = UUID(); return e }; return .request(r)
                 case .folder(var f): f.id = UUID(); f.items = f.items.map(fresh); return .folder(f)
                 }
             }
@@ -610,6 +699,58 @@ final class AppModel: ObservableObject {
     }
 
     /// Where {{name}} comes from for the selected tab, read fresh (hover card): flow values → environment → collection → globals.
+    // MARK: Adding variables (hover "Add variable…", right-click "Set as Variable…")
+
+    /// Where a new variable can go for the open tab: the active environment, its collection, Globals.
+    func variableTargets() -> [(VariableTarget, String)] {
+        var r: [(VariableTarget, String)] = []
+        if let env = workspace.activeEnvironment { r.append((.environment(env.id), "Environment · \(env.name)")) }
+        if let src = tab(selectedId)?.source, let c = workspace.collections.first(where: { $0.id == src.collectionId }) {
+            r.append((.collection(c.id), "Collection · \(c.name)"))
+        }
+        r.append((.globals, "Globals"))
+        return r
+    }
+
+    /// Sets `name` to `value` there: an existing row with that name is updated, otherwise a row is added.
+    func setVariable(_ name: String, _ value: String, in target: VariableTarget) {
+        var ws = workspace
+        switch target {
+        case .environment(let id):
+            guard let i = ws.environments.firstIndex(where: { $0.id == id }) else { return }
+            if let j = ws.environments[i].values.firstIndex(where: { $0.key == name }) { ws.environments[i].values[j].value = value; ws.environments[i].values[j].enabled = true }
+            else { ws.environments[i].values.append(EnvVariable(name, value)) }
+        case .collection(let id):
+            guard let i = ws.collections.firstIndex(where: { $0.id == id }) else { return }
+            if let j = ws.collections[i].variables.firstIndex(where: { $0.key == name }) { ws.collections[i].variables[j].value = value; ws.collections[i].variables[j].enabled = true }
+            else { ws.collections[i].variables.append(KV(name, value)) }
+        case .globals:
+            if let j = ws.globals.firstIndex(where: { $0.key == name }) { ws.globals[j].value = value; ws.globals[j].enabled = true }
+            else { ws.globals.append(EnvVariable(name, value)) }
+        }
+        workspace = ws
+        Log.info("variables", "Variable added or updated (\(String(describing: target).prefix(11)))")
+    }
+
+    /// Hovering an undefined {{name}} → "Add variable…".
+    func addUndefinedVariable(_ name: String) {
+        guard let a = AddVariable.ask("Add variable", name, "", variableTargets()) else { return }
+        setVariable(a.name, a.value, in: a.target)
+    }
+
+    /// The selected text becomes a variable's value and is replaced by {{name}}.
+    func setAsVariable(in tv: NSTextView) {
+        let sel = tv.selectedRange()
+        let text = tv.string as NSString
+        guard sel.length > 0, NSMaxRange(sel) <= text.length else { return }
+        let value = text.substring(with: sel)
+        let suggested = VariableHint.suggestName(before: text.substring(to: sel.location))
+        guard let a = AddVariable.ask("Set as variable", suggested, value, variableTargets()) else { return }
+        setVariable(a.name, a.value, in: a.target)
+        tv.window?.makeFirstResponder(tv)
+        tv.insertText("{{\(a.name)}}", replacementRange: sel)
+    }
+
     func variableInfo(_ name: String) -> VariableInfo {
         var layers: [VariableHint.Layer] = []
         let tab = tab(selectedId)

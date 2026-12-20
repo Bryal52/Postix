@@ -8,12 +8,17 @@ public struct RunPlan: Sendable {
     public var delayMs: Int
     public var environment: RequestEnvironment?
     public var globals: [String: String]
+    /// Data-file rows: iteration i uses row i (the last row once there are more iterations than rows).
+    public var data: [RunDataRow]
 
     public init(collection: RequestCollection, folderId: UUID? = nil, iterations: Int = 1, delayMs: Int = 0,
-                environment: RequestEnvironment? = nil, globals: [String: String] = [:]) {
+                environment: RequestEnvironment? = nil, globals: [String: String] = [:], data: [RunDataRow] = []) {
         self.collection = collection; self.folderId = folderId; self.iterations = max(1, iterations)
-        self.delayMs = max(0, delayMs); self.environment = environment; self.globals = globals
+        self.delayMs = max(0, delayMs); self.environment = environment; self.globals = globals; self.data = data
     }
+
+    /// The data row for an iteration (0-based); nil without a data file.
+    public func row(_ iteration: Int) -> RunDataRow? { data.isEmpty ? nil : data[min(iteration, data.count - 1)] }
 
     /// The requests in run order.
     public var requests: [SavedRequest] {
@@ -50,8 +55,12 @@ public struct RunSummary: Sendable, CustomStringConvertible {
 /// Cancel the calling Task to stop.
 public final class CollectionRunner: @unchecked Sendable {
     public let transport: HTTPTransport
+    /// Cookies kept between the run's requests (and the app's other requests); nil = none.
+    public var cookieJar: CookieJar?
 
-    public init(transport: HTTPTransport = URLSessionTransport()) { self.transport = transport }
+    public init(transport: HTTPTransport = URLSessionTransport(), cookieJar: CookieJar? = nil) {
+        self.transport = transport; self.cookieJar = cookieJar
+    }
 
     public func run(_ plan: RunPlan, onResult: @escaping @Sendable (RunResult) -> Void) async -> RunSummary {
         let store = VariableStore()
@@ -59,6 +68,7 @@ public final class CollectionRunner: @unchecked Sendable {
         store.replaceAll(.globals, plan.globals)
         if let env = plan.environment { store.replaceAll(.environment, env.dictionary) }
         let runner = RequestRunner(store: store, transport: transport)
+        runner.cookieJar = cookieJar
         let requests = plan.requests
         var summary = RunSummary()
         let started = Date()
@@ -69,7 +79,8 @@ public final class CollectionRunner: @unchecked Sendable {
                 let chain = (plan.environment?.scriptChain ?? []) + plan.collection.scriptChain(for: request.id)
                 let location = [plan.collection.name] + (plan.collection.path(to: request.id)?.folders.map(\.name) ?? []) + [request.name]
                 let ex = await runner.run(.init(spec: request.spec, scripts: chain, iteration: iteration, iterationCount: plan.iterations,
-                                                context: .init(requestName: request.name, environmentName: plan.environment?.name, location: location)))
+                                                context: .init(requestName: request.name, environmentName: plan.environment?.name, location: location,
+                                                               iterationData: plan.row(iteration))))
                 summary.total += 1
                 summary.passed += ex.passed
                 summary.failed += ex.failed

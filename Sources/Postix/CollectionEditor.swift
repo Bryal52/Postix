@@ -5,6 +5,7 @@ import SwiftUI
 struct CollectionEditor: View {
     @EnvironmentObject var app: AppModel
     let itemId: UUID
+    @ObservedObject private var flags = FeatureFlags.shared
     @UIState private var section = 0
     @UIState private var pane: ScriptPane?
 
@@ -20,22 +21,38 @@ struct CollectionEditor: View {
                         .textFieldStyle(.plain)
                         .font(.system(size: 16, weight: .semibold))
                     Spacer()
-                    Button { app.open(.runner(itemId)) } label: { Label("Run", systemImage: "play.fill") }
-                        .buttonStyle(QuietButtonStyle())
-                    if isCollection { Button("Export") { ImportExport.export(c) }.buttonStyle(QuietButtonStyle()) }
-                }
-                if isCollection {
-                    Picker("", selection: $section) {
-                        Text("Variables").tag(0)
-                        Text("Scripts").tag(1)
+                    if flags.on(.runner) {
+                        Button { app.open(.runner(itemId)) } label: { Label("Run", systemImage: "play.fill") }
+                            .buttonStyle(QuietButtonStyle())
                     }
-                    .pickerStyle(.segmented).labelsHidden().fixedSize()
+                    if isCollection {
+                        Button("Export") { ImportExport.export(c) }.buttonStyle(QuietButtonStyle())
+                        if flags.on(.docs) {
+                            Button { DocsExport.shared.start(c.id) } label: { Label("Documentation", systemImage: "doc.richtext") }
+                                .buttonStyle(QuietButtonStyle())
+                                .help("Export Documentation (HTML)…")
+                        }
+                    }
                 }
-                if isCollection && section == 0 {
+                // Folders have no Variables: their first section is Scripts.
+                Picker("", selection: Binding(get: { !isCollection && section == 0 ? 1 : section }, set: { section = $0 })) {
+                    if isCollection { Text("Variables").tag(0) }
+                    Text("Scripts").tag(1)
+                    if flags.on(.docs) { Text("Docs").tag(2) }
+                }
+                .pickerStyle(.segmented).labelsHidden().fixedSize()
+                if section == 2 && !flags.on(.docs) {
+                    FeatureOffView(feature: .docs)
+                } else if section == 2 {
+                    DescriptionEditor(text: Binding(get: { app.itemDescription(itemId) }, set: { app.setItemDescription(itemId, $0) }),
+                                      placeholder: "Describe this \(isCollection ? "API" : "folder") in Markdown: what it's for, how to sign in, conventions…")
+                } else if isCollection && section == 0 {
                     KVTable(rows: Binding(get: { c.variables }, set: { v in app.updateCollection(c.id) { $0.variables = v } }),
                             keyTitle: "Variable", valueTitle: "Value", addTitle: "Add variable")
                     Text("Collection variables: {{name}} in all its requests. Environment beats collection; local variables beat everything.")
                         .font(.caption).foregroundStyle(.secondary)
+                } else if !flags.on(.scripts) {
+                    FeatureOffView(feature: .scripts)
                 } else {
                     ScriptsSection(scripts: scriptsBinding(c), pane_: $pane,
                                    preHint: "Runs before every request in this \(isCollection ? "collection" : "folder")",

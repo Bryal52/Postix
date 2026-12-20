@@ -34,6 +34,32 @@ public enum VariableHint {
         return nil
     }
 
+    /// "Set as Variable": a name for the selected value from what stands just before it —
+    /// a JSON key (`"cardId": "…`), a query or form parameter (`?amount=…`, `&id=…`), or a header (`X-Token: …`).
+    public static func suggestName(before: String) -> String {
+        let tail = String(before.suffix(200))
+        let patterns = [
+            #""([A-Za-z_$][\w$.-]*)"\s*:\s*"?$"#,          // JSON
+            #"(?:^|[?&;\s])([A-Za-z_][\w.-]*)=$"#,           // query / form
+            #"^\s*([A-Za-z][\w-]*)\s*:\s*$"#,              // header line
+        ]
+        for p in patterns {
+            guard let re = try? NSRegularExpression(pattern: p, options: [.anchorsMatchLines]) else { continue }
+            let ns = tail as NSString
+            if let m = re.firstMatch(in: tail, range: NSRange(location: 0, length: ns.length)) {
+                return ns.substring(with: m.range(at: 1))
+            }
+        }
+        return ""
+    }
+
+    /// A name a variable may have: not empty, no braces, no spaces at the ends.
+    public static func validName(_ name: String) -> String? {
+        let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !n.isEmpty, !n.contains("{"), !n.contains("}"), !n.hasPrefix("$"), !n.contains("\n") else { return nil }
+        return n
+    }
+
     /// Where `name` comes from right now: the first layer that has it enabled; script rows are not variables.
     public static func info(_ name: String, layers: [Layer]) -> VariableInfo {
         if name.hasPrefix("$") {

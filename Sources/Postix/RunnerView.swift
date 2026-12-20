@@ -10,15 +10,35 @@ final class RunnerState: ObservableObject {
     @Published var summary: RunSummary?
     @Published var running = false
     @Published var selected: RunResult.ID?
+    /// Data file (CSV or JSON): one row per iteration, as pm.iterationData and {{column}}.
+    @Published var dataRows: [RunDataRow] = []
+    @Published var dataFile: String?
+    @Published var dataError: String?
     private var task: Task<Void, Never>?
 
-    func start(_ plan: RunPlan, transport: HTTPTransport, done: @escaping (RunSummary) -> Void) {
+    /// Reads a data file; the iterations follow its row count.
+    func loadData(_ url: URL) {
+        do {
+            let rows = try RunData.load(url)
+            dataRows = rows
+            dataFile = url.lastPathComponent
+            dataError = nil
+            iterations = rows.count
+            Log.info("runner", "Data file: \(rows.count) rows, \(rows.first?.keys.count ?? 0) columns")
+        } catch {
+            dataError = error.localizedDescription
+        }
+    }
+
+    func clearData() { dataRows = []; dataFile = nil; dataError = nil }
+
+    func start(_ plan: RunPlan, transport: HTTPTransport, cookieJar: CookieJar? = nil, done: @escaping (RunSummary) -> Void) {
         stop()
         results = []
         summary = nil
         selected = nil
         running = true
-        let runner = CollectionRunner(transport: transport)
+        let runner = CollectionRunner(transport: transport, cookieJar: cookieJar)
         Log.info("runner", "Run \"\(plan.collection.name)\": \(plan.requests.count) requests × \(plan.iterations), delay \(plan.delayMs) ms, environment: \(plan.environment?.name ?? "none")")
         task = Task { [weak self] in
             let s = await runner.run(plan) { r in
@@ -53,13 +73,15 @@ private struct RunnerContent: View {
     @EnvironmentObject var app: AppModel
     let targetId: UUID
     @ObservedObject var state: RunnerState
+    @ObservedObject private var flags = FeatureFlags.shared
 
     private var collection: RequestCollection? { app.workspace.collection(containing: targetId) }
 
     private var plan: RunPlan? {
         guard let c = collection else { return nil }
         return RunPlan(collection: c, folderId: c.id == targetId ? nil : targetId, iterations: state.iterations,
-                       delayMs: state.delayMs, environment: app.workspace.activeEnvironment, globals: app.workspace.globalValues)
+                       delayMs: state.delayMs, environment: app.workspace.activeEnvironment, globals: app.workspace.globalValues,
+                       data: Feature.runnerData.isOn ? state.dataRows : [])
     }
 
     var body: some View {
@@ -72,6 +94,7 @@ private struct RunnerContent: View {
                     Spacer()
                 }
                 settings(plan)
+                if flags.on(.runnerData) { RunnerDataBar(state: state) }
                 if let s = state.summary { summaryTiles(s) } else if state.running { progressTiles(plan) }
                 Divider()
                 GeometryReader { geo in
@@ -101,7 +124,7 @@ private struct RunnerContent: View {
                     .buttonStyle(SolidButtonStyle(color: Color(hex: 0x4B5563)))
             } else {
                 Button {
-                    state.start(plan, transport: app.transport) { app.apply($0) }
+                    state.start(plan, transport: app.transport, cookieJar: Feature.cookieJar.isOn ? app.cookieJar : nil) { app.apply($0) }
                 } label: { Label("Run", systemImage: "play.fill").frame(width: 80) }
                 .buttonStyle(SolidButtonStyle())
                 .disabled(plan.requests.isEmpty)
@@ -135,6 +158,13 @@ private struct RunnerContent: View {
     private var resultsTable: some View {
         Table(state.results, selection: $state.selected) {
             TableColumn("#") { r in Text("\(r.iteration + 1)").monospacedDigit().foregroundStyle(.secondary) }.width(min: 24, ideal: 30)
+            TableColumn("Data") { r in
+                if let row = RunPlan(collection: RequestCollection(name: ""), data: state.dataRows).row(r.iteration) {
+                    Text(row.keys.prefix(3).map { row.values[$0] ?? "" }.joined(separator: " · "))
+                        .font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1)
+                } else { Text("—").foregroundStyle(.tertiary) }
+            }
+            .width(min: 30, ideal: state.dataRows.isEmpty ? 30 : 80, max: 160)
             TableColumn("Request") { r in
                 HStack(spacing: 6) {
                     Text(r.execution.sent?.method ?? "").font(.system(size: 9.5, weight: .bold, design: .rounded))

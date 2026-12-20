@@ -60,6 +60,30 @@ public sealed class AesFileBox(byte[] key) : ISecretBox
     }
 }
 
+/// A data file encrypted with the store's box (DPAPI on Windows): "PSTXW1" + the box's bytes.
+/// Files without the mark are plain JSON from older versions.
+public static class Sealed
+{
+    static readonly byte[] Magic = "PSTXW1"u8.ToArray();
+    public static bool IsSealed(byte[] d) => d.AsSpan().StartsWith(Magic);
+    public static byte[] Seal(ISecretBox box, byte[] plain) => [.. Magic, .. box.Protect(plain)];
+    /// The plain bytes; null when the box can't open them (another Windows user or PC).
+    public static byte[]? Open(ISecretBox box, byte[] data, out bool wasPlain)
+    {
+        wasPlain = !IsSealed(data);
+        return wasPlain ? data : box.Unprotect(data[Magic.Length..]);
+    }
+    public static void Write(ISecretBox box, string path, string json) => AtomicFile.Write(path, Seal(box, Encoding.UTF8.GetBytes(json)));
+    public static string? Read(ISecretBox box, string path)
+    {
+        if (!File.Exists(path)) return null;
+        var plain = Open(box, File.ReadAllBytes(path), out _);
+        return plain == null ? null : Encoding.UTF8.GetString(plain);
+    }
+}
+
+public sealed class UndecryptableException() : Exception("it is encrypted for another Windows user or PC");
+
 public static class Paths
 {
     /// %APPDATA%\Postix on Windows; POSTIX_DATA overrides it (tests).
@@ -112,6 +136,10 @@ public sealed class WorkspaceStore
     Dictionary<string, string> foreignSecrets = new();
     bool secretsUnreadable;
 
+    /// Writes data files encrypted when true (Settings → Features → "Encrypt data files"), plain JSON when false.
+    /// Encrypted files are read either way; on load, files not in the chosen form are rewritten.
+    public bool Seal { get; set; } = true;
+
     public WorkspaceStore(string? directory = null, ISecretBox? box = null)
     {
         Directory = directory ?? Paths.Data;
@@ -120,6 +148,15 @@ public sealed class WorkspaceStore
 
     string Dir(string name) => Path.Combine(Directory, name);
     string SecretsFile => Dir("secrets.bin");
+
+    /// A data file as text: encrypted files are opened with the box, plain ones (older versions) read as they are.
+    string ReadData(string path, ref bool rewrite)
+    {
+        var plain = Sealed.Open(box, File.ReadAllBytes(path), out var wasPlain) ?? throw new UndecryptableException();
+        if (wasPlain == Seal) rewrite = true;
+        else written[path] = Convert.ToBase64String(SHA256.HashData(plain));
+        return Encoding.UTF8.GetString(plain);
+    }
 
     sealed class State
     {
@@ -137,6 +174,8 @@ public sealed class WorkspaceStore
             var ws = new Workspace();
             var problems = new List<string>();
             unreadable.Clear();
+            loaded = true;
+            bool plainFiles = false;
             List<T> Read<T>(string sub)
             {
                 var dir = Dir(sub);
@@ -144,19 +183,21 @@ public sealed class WorkspaceStore
                 var list = new List<T>();
                 foreach (var f in System.IO.Directory.GetFiles(dir, "*.json").OrderBy(f => f, StringComparer.Ordinal))
                 {
-                    try { list.Add(Json.Read<T>(File.ReadAllText(f)) ?? throw new InvalidDataException("empty")); }
+                    try { list.Add(Json.Read<T>(ReadData(f, ref plainFiles)) ?? throw new InvalidDataException("empty")); }
                     catch (Exception e) { unreadable.Add(Path.GetFileName(f)); problems.Add($"Could not read {sub}/{Path.GetFileName(f)}: {e.Message}"); }
                 }
                 return list;
             }
-            State state;
-            try { state = File.Exists(Dir("state.json")) ? Json.Read<State>(File.ReadAllText(Dir("state.json"))) ?? new() : new(); } catch { state = new(); }
+            State state = new();
+            try { if (File.Exists(Dir("state.json"))) state = Json.Read<State>(ReadData(Dir("state.json"), ref plainFiles)) ?? new(); }
+            catch (UndecryptableException) { unreadable.Add("state.json"); }
+            catch { }
             ws.Collections = Ordered(Read<RequestCollection>("collections"), state.CollectionOrder, c => c.Id);
             ws.Environments = Ordered(Read<RequestEnvironment>("environments"), state.EnvironmentOrder, e => e.Id);
             if (File.Exists(Dir("globals.json")))
             {
-                try { ws.Globals = Json.Read<List<EnvVariable>>(File.ReadAllText(Dir("globals.json"))) ?? new(); }
-                catch { unreadable.Add("globals.json"); problems.Add("Could not read globals.json"); }
+                try { ws.Globals = Json.Read<List<EnvVariable>>(ReadData(Dir("globals.json"), ref plainFiles)) ?? new(); }
+                catch (Exception e) { unreadable.Add("globals.json"); problems.Add("Could not read globals.json: " + e.Message); }
             }
             if (state.ActiveEnvironmentId is Guid id && ws.Environments.Any(e => e.Id == id)) ws.ActiveEnvironmentId = id;
 
@@ -187,11 +228,12 @@ public sealed class WorkspaceStore
             foreach (var e in ws.Environments) Fill(e.Values, e.Id.ToString());
             var known = ws.Environments.Select(e => e.Id.ToString()).Append("globals").ToHashSet();
             foreignSecrets = secrets.Where(p => !known.Contains(p.Key.Split('/')[0])).ToDictionary(p => p.Key, p => p.Value);
-            if (plainSecrets && !secretsUnreadable)
+            if ((plainSecrets && !secretsUnreadable) || plainFiles)
             {
-                try { SaveLocked(ws); Log.Info("store", "Moved secret values out of the environment files"); }
-                catch (Exception e) { Log.Error("store", "Could not move secrets: " + e.Message); }
+                try { SaveLocked(ws); Log.Info("store", plainFiles ? (Seal ? "Encrypted the data files" : "Decrypted the data files (encryption is off)") : "Moved secret values out of the environment files"); }
+                catch (Exception e) { Log.Error("store", "Could not update the data files: " + e.Message); }
             }
+            if (Seal) SealTrash();
             return (ws, problems);
         }
     }
@@ -204,6 +246,9 @@ public sealed class WorkspaceStore
         var ws = Json.Clone(live);
         // A store that saves without loading first must not overwrite secrets it can't read
         if (!loaded && File.Exists(SecretsFile) && box.Unprotect(File.ReadAllBytes(SecretsFile)) == null) secretsUnreadable = true;
+        // ...nor data files it can't decrypt (they'd look deleted and go to Trash, or be overwritten)
+        if (!loaded) foreach (var f in new[] { "collections", "environments" }.Where(d => System.IO.Directory.Exists(Dir(d))).SelectMany(d => System.IO.Directory.GetFiles(Dir(d), "*.json")).Concat(new[] { Dir("globals.json"), Dir("state.json") }).Where(File.Exists))
+            if (Sealed.Open(box, File.ReadAllBytes(f), out _) == null) unreadable.Add(Path.GetFileName(f));
         var secrets = new Dictionary<string, string>(foreignSecrets);
         // A secrets file we couldn't read is never overwritten: values stay in the JSON instead.
         void Stash(List<EnvVariable> rows, string owner)
@@ -213,7 +258,7 @@ public sealed class WorkspaceStore
         }
         Stash(ws.Globals, "globals");
         foreach (var e in ws.Environments) Stash(e.Values, e.Id.ToString());
-        if (!secretsUnreadable) WriteIfChanged(SecretsFile, box.Protect(Encoding.UTF8.GetBytes(Json.Write(secrets, false))), compare: false);
+        if (!secretsUnreadable) WriteIfChanged(SecretsFile, box.Protect(Encoding.UTF8.GetBytes(Json.Write(secrets, false))), compare: false, seal: false);
 
         void Sync<T>(string sub, List<T> items, Func<T, Guid> id)
         {
@@ -240,15 +285,25 @@ public sealed class WorkspaceStore
         Sync("environments", ws.Environments, e => e.Id);
         if (!unreadable.Contains("globals.json")) WriteIfChanged(Dir("globals.json"), Encoding.UTF8.GetBytes(Json.Write(ws.Globals)));
         var state = new State { ActiveEnvironmentId = ws.ActiveEnvironmentId, CollectionOrder = ws.Collections.Select(c => c.Id).ToList(), EnvironmentOrder = ws.Environments.Select(e => e.Id).ToList() };
-        WriteIfChanged(Dir("state.json"), Encoding.UTF8.GetBytes(Json.Write(state)));
+        if (!unreadable.Contains("state.json")) WriteIfChanged(Dir("state.json"), Encoding.UTF8.GetBytes(Json.Write(state)));
     }
 
-    void WriteIfChanged(string path, byte[] data, bool compare = true)
+    /// Every data file is written encrypted; unchanged ones aren't rewritten.
+    void WriteIfChanged(string path, byte[] data, bool compare = true, bool seal = true)
     {
         var key = Convert.ToBase64String(SHA256.HashData(data));
         if (compare && written.TryGetValue(path, out var k) && k == key && File.Exists(path)) return;
-        AtomicFile.Write(path, data);
+        AtomicFile.Write(path, seal && Seal ? Sealed.Seal(box, data) : data);
         written[path] = key;
+    }
+
+    /// Deleted items in Trash were plain JSON before encryption: encrypt them in place too.
+    void SealTrash()
+    {
+        var trash = Dir("Trash");
+        if (!System.IO.Directory.Exists(trash)) return;
+        foreach (var f in System.IO.Directory.GetFiles(trash, "*.json"))
+            try { var d = File.ReadAllBytes(f); if (!Sealed.IsSealed(d)) AtomicFile.Write(f, Sealed.Seal(box, d)); } catch { }
     }
 
     static List<T> Ordered<T>(List<T> items, List<Guid> order, Func<T, Guid> id)
@@ -345,8 +400,17 @@ public sealed class AppSettings
     public double SidebarWidth { get; set; } = 280;
     /// The first-launch hint next to the bug button was seen.
     public bool BugHintSeen { get; set; }
+    /// "Lock Postix with Windows Hello": nothing is shown until Windows Hello (face, fingerprint or PIN).
+    public bool AppLock { get; set; }
+    /// Settings → Features (all off until switched on).
+    public bool EncryptFiles { get; set; }
+    public bool PasswordExport { get; set; }
+    public bool AppLockFeature { get; set; }
+    /// Settings → Features: the functions switched off (all others are on). See Feature.
+    public Dictionary<string, bool> Flags { get; set; } = new();
 
     public static string FileIn(string dir) => Path.Combine(dir, "settings.json");
-    public static AppSettings Load(string dir) { try { return Json.Read<AppSettings>(File.ReadAllText(FileIn(dir))) ?? new(); } catch { return new(); } }
-    public void Save(string dir) { try { AtomicFile.Write(FileIn(dir), Encoding.UTF8.GetBytes(Json.Write(this))); } catch { } }
+    /// Settings hold no data (theme, sizes, switches): plain JSON, so the switches are read before any key is needed.
+    public static AppSettings Load(string dir, ISecretBox box) { try { return Json.Read<AppSettings>(Sealed.Read(box, FileIn(dir)) ?? "") ?? new(); } catch { return new(); } }
+    public void Save(string dir, ISecretBox box) { try { AtomicFile.Write(FileIn(dir), Encoding.UTF8.GetBytes(Json.Write(this))); } catch { } }
 }

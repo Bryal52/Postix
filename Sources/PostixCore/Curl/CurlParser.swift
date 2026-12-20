@@ -503,3 +503,9 @@ public enum CurlParser {
         return s.addingPercentEncoding(withAllowedCharacters: allowed) ?? s
     }
 }
+
+public extension CurlRequest {
+    init(url: URL, method: String, headers: [Header], body: Data? = nil) {
+        self.init(url: url, method: method, headers: headers, body: body, insecure: false, followRedirects: false, timeout: nil, warnings: [])
+    }
+}

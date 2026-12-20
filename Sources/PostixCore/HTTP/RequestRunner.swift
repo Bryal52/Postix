@@ -27,6 +27,8 @@ public struct Execution: Codable, Equatable, Identifiable, Sendable {
     public var locals: [String: String] = [:]
     /// Shown instead of an empty body when History no longer keeps it.
     public var note: String?
+    /// The page made by pm.visualizer.set in a Post-response script (Visualize tab).
+    public var visualization: Visualization?
 
     public init() {}
 
@@ -39,6 +41,10 @@ public struct Execution: Codable, Equatable, Identifiable, Sendable {
 public final class RequestRunner: @unchecked Sendable {
     public let store: VariableStore
     public let transport: HTTPTransport
+    /// Where OAuth 2.0 tokens are kept (the app's encrypted store; a fresh one in tests).
+    public var oauthTokens: OAuthTokenStore = .shared
+    /// Cookies kept between requests (the app's jar); nil = none sent or kept (tests, one-off runs).
+    public var cookieJar: CookieJar?
 
     public init(store: VariableStore = VariableStore(), transport: HTTPTransport = URLSessionTransport()) {
         self.store = store
@@ -71,14 +77,23 @@ public final class RequestRunner: @unchecked Sendable {
 
     public func run(_ input: Input) async -> Execution {
         var ex = Execution()
+        if input.spec.isGrpc {   // gRPC calls run from their own tab, not through the HTTP runner
+            ex.skipped = true
+            ex.error = "gRPC requests are invoked from their tab"
+            return ex
+        }
+        // An auth type switched off in Settings → Features: say so rather than send without auth.
+        if let why = Feature.authRefusal(input.spec.auth.type) { ex.error = why; return ex }
+        // Switched-off features do no work here: no scripts, no cookie jar.
+        let cookieJar = Feature.cookieJar.isOn ? self.cookieJar : nil
         var template: CurlTemplate
         do { template = try input.spec.template() } catch {
             ex.error = error.localizedDescription
             return ex
         }
-        let engines = input.scripts.filter { !$0.isEmpty }.map {
+        let engines = (Feature.scripts.isOn ? input.scripts : []).filter { !$0.isEmpty }.map {
             ScriptEngine(pre: $0.pre, post: $0.post, store: store, iterationCount: input.iterationCount,
-                         insecure: template.insecure, transport: transport)
+                         insecure: template.insecure, transport: transport, cookieJar: cookieJar)
         }
         let compile = engines.flatMap(\.compileErrors)
         if !compile.isEmpty { ex.error = compile.joined(separator: "\n"); return ex }
@@ -97,21 +112,82 @@ public final class RequestRunner: @unchecked Sendable {
             if out.skip { ex.skipped = true; ex.locals = locals; return ex }
         }
 
-        let request: CurlRequest
-        do { request = try template.resolve { self.store.replaceIn($0, locals: locals) } } catch {
+        var request: CurlRequest
+        // Data-file values sit under locals, above environment, collection and globals.
+        let data = Feature.runnerData.isOn ? input.context.iterationData?.values ?? [:] : [:]
+        let fill: (String) -> String = { self.store.replaceIn($0, locals: data.merging(locals) { $1 }) }
+        do { request = try template.resolve(fill) } catch {
             ex.error = error.localizedDescription
             ex.locals = locals
             return ex
         }
+        // Auth that needs the final values: an OAuth 2.0 token, an AWS signature (Digest answers the server's 401 below).
+        let auth = input.spec.auth
+        func hasAuthorization() -> Bool { request.header("Authorization") != nil }
+        switch auth.type {
+        case .oauth2 where !hasAuthorization():
+            let a = OAuth2.resolved(auth, fill)
+            do {
+                let t = try await OAuth2.token(for: a, transport: transport, store: oauthTokens, insecure: request.insecure)
+                let prefix = a.oauthHeaderPrefix.trimmingCharacters(in: .whitespaces)
+                request.headers.append(Header("Authorization", prefix.isEmpty ? t.accessToken : "\(prefix) \(t.accessToken)"))
+            } catch {
+                ex.error = error.localizedDescription
+                ex.locals = locals
+                return ex
+            }
+        case .awsV4:
+            AWSSigV4.sign(&request, accessKey: fill(auth.awsAccessKey), secretKey: fill(auth.awsSecretKey),
+                          region: fill(auth.awsRegion).trimmingCharacters(in: .whitespaces),
+                          service: fill(auth.awsService).trimmingCharacters(in: .whitespaces), sessionToken: fill(auth.awsSessionToken))
+        case .jwt:
+            do {
+                let token = try JWT.token(for: auth, fill: fill)
+                if auth.jwtInHeader {
+                    if !hasAuthorization() {
+                        let prefix = fill(auth.jwtHeaderPrefix).trimmingCharacters(in: .whitespaces)
+                        request.headers.append(Header("Authorization", prefix.isEmpty ? token : "\(prefix) \(token)"))
+                    }
+                } else {
+                    let key = fill(auth.jwtQueryKey).trimmingCharacters(in: .whitespaces)
+                    if var c = URLComponents(url: request.url, resolvingAgainstBaseURL: false), !key.isEmpty {
+                        c.percentEncodedQueryItems = (c.percentEncodedQueryItems ?? []) + [URLQueryItem(name: key, value: token)]
+                        if let u = c.url { request.url = u }
+                    }
+                }
+            } catch {
+                ex.error = error.localizedDescription
+                ex.locals = locals
+                return ex
+            }
+        default: break
+        }
+        if let jar = cookieJar, request.header("Cookie") == nil, let c = jar.header(for: request.url) {
+            request.headers.append(Header("Cookie", c))
+        }
         ex.sent = .init(method: request.method, url: request.url.absoluteString, headers: request.headers, body: request.body)
         ex.date = Date()
 
+        var options = TransportOptions(insecure: request.insecure, followRedirects: request.followRedirects)
+        // NTLM: the transport answers the server's challenges with this login, all three legs on one connection.
+        if auth.type == .ntlm {
+            options.ntlm = NTLM.Credentials(user: fill(auth.username), password: fill(auth.password),
+                                            domain: fill(auth.ntlmDomain).trimmingCharacters(in: .whitespaces), workstation: fill(auth.ntlmWorkstation))
+        }
         do {
-            ex.response = try await transport.send(request.urlRequest(),
-                                                   options: TransportOptions(insecure: request.insecure, followRedirects: request.followRedirects))
+            ex.response = try await transport.send(request.urlRequest(), options: options)
+            // Digest: the first answer is a 401 with the challenge; answer it once.
+            if auth.type == .digest, ex.response?.status == 401, !hasAuthorization(),
+               let c = ex.response?.header("WWW-Authenticate").flatMap(DigestAuth.challenge) {
+                request.headers.append(Header("Authorization", DigestAuth.authorization(c, method: request.method, uri: DigestAuth.uri(request.url),
+                                                                                         username: fill(auth.username), password: fill(auth.password))))
+                ex.sent = .init(method: request.method, url: request.url.absoluteString, headers: request.headers, body: request.body)
+                ex.response = try await transport.send(request.urlRequest(), options: options)
+            }
         } catch {
             ex.error = error.localizedDescription
         }
+        if let jar = cookieJar, let r = ex.response { jar.store(r.headers, from: request.url) }
 
         // Post-response scripts run even after a network error (pm.response is then absent), as in Postman.
         let scriptResponse = ex.response.map { ScriptResponse(code: $0.status, headers: $0.headers, body: $0.body, responseTime: $0.durationMs) }
@@ -120,6 +196,8 @@ public final class RequestRunner: @unchecked Sendable {
                                        locals: locals, iteration: input.iteration, context: input.context)
             ex.logs += out.logs
             ex.tests += out.tests
+            if !Feature.visualizer.isOn { ex.visualization = nil }
+            else if let v = out.visualization { ex.visualization = v } else if out.visualizationCleared { ex.visualization = nil }
             locals = out.locals.isEmpty ? locals : out.locals
             if let err = out.error, ex.scriptError == nil { ex.scriptError = err }
         }

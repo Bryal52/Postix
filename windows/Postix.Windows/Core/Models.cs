@@ -17,7 +17,10 @@ public sealed class KV
     public KV Copy() => new(Key, Value, Enabled, IsFile);
 }
 
-public enum AuthType { none, bearer, basic, apikey }
+public enum AuthType { none, bearer, basic, apikey, oauth2, digest, awsv4, jwt, ntlm }
+
+/// How an OAuth 2.0 token is obtained.
+public enum OAuthGrant { authorizationCode, clientCredentials, password }
 
 public sealed class Auth
 {
@@ -29,6 +32,58 @@ public sealed class Auth
     public string ApiValue { get; set; } = "";
     /// API key goes to a header (true) or the query string (false).
     public bool ApiInHeader { get; set; } = true;
+
+    // OAuth 2.0 (the token itself is kept apart, encrypted: OAuthTokenStore)
+    public OAuthGrant OAuthGrant { get; set; } = OAuthGrant.authorizationCode;
+    public string OAuthAuthUrl { get; set; } = "";
+    public string OAuthTokenUrl { get; set; } = "";
+    public string OAuthCallbackUrl { get; set; } = OAuth2.DefaultCallback;
+    public string OAuthClientId { get; set; } = "";
+    public string OAuthClientSecret { get; set; } = "";
+    public string OAuthScope { get; set; } = "";
+    /// PKCE (S256) for the authorization code grant.
+    public bool OAuthPkce { get; set; } = true;
+    /// Client id and secret as a Basic Auth header (true) or in the body (false).
+    public bool OAuthClientAuthHeader { get; set; } = true;
+    public string OAuthHeaderPrefix { get; set; } = "Bearer";
+    /// Get or refresh the token by itself on Send when it is missing or expired.
+    public bool OAuthAutoRefresh { get; set; } = true;
+
+    // AWS Signature v4
+    public string AwsAccessKey { get; set; } = "";
+    public string AwsSecretKey { get; set; } = "";
+    public string AwsRegion { get; set; } = "us-east-1";
+    public string AwsService { get; set; } = "execute-api";
+    public string AwsSessionToken { get; set; } = "";
+
+    // JWT Bearer: signed at send time
+    public string JwtAlgorithm { get; set; } = "HS256";
+    public string JwtSecret { get; set; } = "";
+    public bool JwtSecretBase64 { get; set; }
+    public string JwtPrivateKey { get; set; } = "";
+    public string JwtPayload { get; set; } = "{\n  \"sub\": \"1234567890\"\n}";
+    /// Extra header fields as JSON; alg always follows JwtAlgorithm.
+    public string JwtHeader { get; set; } = "{}";
+    /// In the Authorization header (true) or a query parameter (false).
+    public bool JwtInHeader { get; set; } = true;
+    public string JwtHeaderPrefix { get; set; } = "Bearer";
+    public string JwtQueryKey { get; set; } = "token";
+    /// Adds "iat" (now) when the payload has none.
+    public bool JwtAddIat { get; set; } = true;
+
+    // NTLM (Username / Password above)
+    public string NtlmDomain { get; set; } = "";
+    public string NtlmWorkstation { get; set; } = "";
+
+    public static string Title(AuthType t) => t switch
+    {
+        AuthType.none => "No Auth", AuthType.bearer => "Bearer Token", AuthType.basic => "Basic Auth", AuthType.apikey => "API Key",
+        AuthType.oauth2 => "OAuth 2.0", AuthType.digest => "Digest Auth", AuthType.jwt => "JWT Bearer", AuthType.ntlm => "NTLM Authentication", _ => "AWS Signature",
+    };
+    public static string Title(OAuthGrant g) => g switch
+    {
+        OAuthGrant.clientCredentials => "Client Credentials", OAuthGrant.password => "Password Credentials", _ => "Authorization Code",
+    };
 }
 
 public enum BodyMode { none, raw, urlencoded, formdata, binary, graphql }
@@ -72,6 +127,9 @@ public sealed class RequestSpec
     public Auth Auth { get; set; } = new();
     public Body Body { get; set; } = new();
     public RequestSettings Settings { get; set; } = new();
+    /// Set for gRPC requests (method shows "GRPC"); null for HTTP.
+    public Postix.Core.Grpc.GrpcSpec? Grpc { get; set; }
+    [JsonIgnore] public bool IsGrpc => Grpc != null;
 
     public RequestSpec Copy() => Json.Clone(this);
 }
@@ -92,6 +150,11 @@ public sealed class Node
     public RequestSpec? Spec { get; set; }
     public Scripts Scripts { get; set; } = new();
     public List<Node> Items { get; set; } = new();
+    /// Saved responses of a request (null when none, so old files stay as they were).
+    public List<ResponseExample>? Examples { get; set; }
+    /// Markdown description for the exported documentation (null when empty, so old files stay as they were).
+    public string? Description { get; set; }
+    [JsonIgnore] public string Desc { get => Description ?? ""; set => Description = string.IsNullOrEmpty(value) ? null : value; }
 
     public static Node Folder(string name, IEnumerable<Node>? items = null) => new() { Name = name, IsFolder = true, Items = items?.ToList() ?? new() };
     public static Node Request(string name, RequestSpec spec, Scripts? scripts = null) => new() { Name = name, Spec = spec, Scripts = scripts ?? new() };
@@ -104,6 +167,9 @@ public sealed class RequestCollection
     public List<KV> Variables { get; set; } = new();
     public Scripts Scripts { get; set; } = new();
     public List<Node> Items { get; set; } = new();
+    /// Markdown description for the exported documentation (null when empty).
+    public string? Description { get; set; }
+    [JsonIgnore] public string Desc { get => Description ?? ""; set => Description = string.IsNullOrEmpty(value) ? null : value; }
 
     public IEnumerable<Node> AllNodes() => Walk(Items);
     static IEnumerable<Node> Walk(IEnumerable<Node> items)

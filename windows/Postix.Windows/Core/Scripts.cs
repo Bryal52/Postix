@@ -63,9 +63,14 @@ public sealed class ScriptOutcome
     public string? Error { get; set; }
     public List<TestResult> Tests { get; set; } = new();
     public List<string> Logs { get; set; } = new();
+    /// Set by pm.visualizer.set in this script.
+    public Visualization? Visualization { get; set; }
+    /// pm.visualizer.clear() was the last visualizer call.
+    public bool VisualizationCleared { get; set; }
 }
 
-public sealed record ScriptContext(string? RequestName = null, string? EnvironmentName = null, int Iteration = 0, int IterationCount = 1);
+/// IterationData: the Runner's data row as a JSON object (pm.iterationData), null outside a data run.
+public sealed record ScriptContext(string? RequestName = null, string? EnvironmentName = null, int Iteration = 0, int IterationCount = 1, string? IterationData = null);
 
 /// Runs Postman-style scripts (pm API) in Jint. A script may compute for TimeLimit (waiting for pm.sendRequest
 /// doesn't count); it can't touch files or the network except through pm.sendRequest (http/https only).
@@ -74,7 +79,8 @@ public static class ScriptRunner
     public static TimeSpan TimeLimit = TimeSpan.FromSeconds(30);
 
     public static ScriptOutcome Run(bool pre, string code, ScriptRequest request, ScriptResponse? response,
-                                    Dictionary<string, string> locals, VariableStore store, ScriptContext ctx, CancellationToken cancel = default)
+                                    Dictionary<string, string> locals, VariableStore store, ScriptContext ctx, CancellationToken cancel = default,
+                                    CookieJar? cookies = null)
     {
         var outcome = new ScriptOutcome { Locals = new(locals) };
         if (string.IsNullOrWhiteSpace(code)) { outcome.Request = request; return outcome; }
@@ -96,7 +102,7 @@ public static class ScriptRunner
         {
             if (waiting) Interlocked.Exchange(ref waitingSince, Math.Max(1, watch.Elapsed.Ticks));
             else { var since = Interlocked.Exchange(ref waitingSince, 0); if (since > 0) Interlocked.Add(ref waitedTicks, watch.Elapsed.Ticks - since); }
-        }, cts.Token);
+        }, cts.Token) { Jar = cookies };
         var engine = new Engine(o => o.CancellationToken(cts.Token).LimitMemory(512L << 20).LimitRecursion(2000).Strict(false));
         engine.SetValue("__native", native);
         try
@@ -106,7 +112,7 @@ public static class ScriptRunner
             {
                 kind = pre ? "prerequest" : "test",
                 request, response, locals, requestName = ctx.RequestName, environmentName = ctx.EnvironmentName,
-                iteration = ctx.Iteration, iterationCount = ctx.IterationCount, requestId = Guid.NewGuid().ToString(),
+                iteration = ctx.Iteration, iterationCount = ctx.IterationCount, requestId = Guid.NewGuid().ToString(), iterationData = ctx.IterationData,
             };
             engine.Invoke("__begin", JsonSerializer.Serialize(input, Json.Compact));
             try { engine.Execute("__compiled = async function(pm, console, tests, postman, request, responseBody, responseCode, responseTime, responseHeaders, environment, globals, iteration, setTimeout, clearTimeout, require) {\n" + code + "\n}"); }
@@ -131,6 +137,13 @@ public static class ScriptRunner
             outcome.Skip = root.GetProperty("skip").GetBoolean();
             outcome.Tests = root.GetProperty("tests").Deserialize<List<TestResult>>(Json.Options) ?? new();
             if (root.TryGetProperty("error", out var err) && err.ValueKind == JsonValueKind.String) outcome.Error = err.GetString();
+            // vis: absent = not touched, null = pm.visualizer.clear(), object = set (rendered by the same renderer as the Mac)
+            if (root.TryGetProperty("vis", out var vis))
+            {
+                if (vis.ValueKind == JsonValueKind.Object)
+                    outcome.Visualization = Visualizer.Render(vis.GetProperty("template").GetString() ?? "", vis.GetProperty("data").GetString() ?? "null");
+                else if (vis.ValueKind == JsonValueKind.Null) outcome.VisualizationCleared = true;
+            }
         }
         catch (Exception e) when (timedOut)
         {
@@ -162,6 +175,37 @@ public static class ScriptRunner
         public void varSet(string scope, string key, string value) => store.Set(Scope(scope), key, value);
         public void varUnset(string scope, string key) => store.Unset(Scope(scope), key);
         public void varClear(string scope) => store.Clear(Scope(scope));
+
+        /// pm.cookies.jar(): the run's cookie jar (null outside a run). Values never go to the log.
+        internal CookieJar? Jar { get; set; }
+        static Uri? CookieUrl(string u) => Uri.TryCreate(u.Contains("://") ? u : "http://" + u, UriKind.Absolute, out var x) && x.Host.Length > 0 ? x : null;
+        /// JSON list of {name, value, domain, path, …} for `url`; "null" when there's no jar.
+        public string cookieAll(string url) => Jar == null ? "null" : CookieUrl(url) is { } u
+            ? JsonSerializer.Serialize(Jar.CookiesFor(u).Select(c => new { name = c.Name, value = c.Value, domain = c.Domain, path = c.Path, secure = c.Secure, httpOnly = c.HttpOnly, expires = c.Expires?.ToString("o") }))
+            : "[]";
+        public string cookieSet(string url, string name, string value, string optsJson)
+        {
+            if (Jar == null) return "Cookie jar is not available here";
+            if (CookieUrl(url) is not { } u) return "Invalid URL for the cookie: " + url;
+            if (name.Length == 0) return "A cookie needs a name";
+            string path = "/"; DateTimeOffset? expires = null; bool secure = false, httpOnly = false;
+            try
+            {
+                using var o = JsonDocument.Parse(optsJson);
+                if (o.RootElement.ValueKind == JsonValueKind.Object)
+                {
+                    if (o.RootElement.TryGetProperty("path", out var p) && p.ValueKind == JsonValueKind.String) path = p.GetString() ?? "/";
+                    if (o.RootElement.TryGetProperty("secure", out var s) && s.ValueKind == JsonValueKind.True) secure = true;
+                    if (o.RootElement.TryGetProperty("httpOnly", out var h) && h.ValueKind == JsonValueKind.True) httpOnly = true;
+                    if (o.RootElement.TryGetProperty("expires", out var e) && e.ValueKind == JsonValueKind.String && DateTimeOffset.TryParse(e.GetString(), out var ed)) expires = ed;
+                }
+            }
+            catch { }
+            Jar.Set(u, name, value, path, expires, secure, httpOnly);
+            return "";
+        }
+        public string cookieUnset(string url, string name) { if (Jar == null) return "Cookie jar is not available here"; if (CookieUrl(url) is { } u) Jar.Unset(u, name); return ""; }
+        public string cookieClear(string url) { if (Jar == null) return "Cookie jar is not available here"; if (CookieUrl(url) is { } u) Jar.Clear(u); return ""; }
         public string varAll(string scope) => JsonSerializer.Serialize(store.All(Scope(scope)));
         public string? lookup(string key) => store.Lookup(key);
         public string replaceIn(string text, string localsJson) => store.ReplaceIn(text, JsonSerializer.Deserialize<Dictionary<string, string>>(localsJson));
@@ -251,6 +295,75 @@ public static class ScriptRunner
   G.CryptoJS = CryptoJS;
   G.btoa = s => N.hexToBase64(N.latin1ToHex(String(s)));
   G.atob = b => N.hexToLatin1(N.base64ToHex(String(b)));
+  // ---------- xml2Json (Postman's legacy helper; xml2js style: attributes in $, text in _, repeated elements as arrays) ----------
+  G.xml2Json = function (xml) {
+    const s = String(xml === undefined || xml === null ? '' : xml);
+    let i = 0;
+    const ent = t => t.replace(/&(lt|gt|amp|quot|apos|#\d+|#x[0-9a-fA-F]+);/g, (m, e) =>
+      e === 'lt' ? '<' : e === 'gt' ? '>' : e === 'amp' ? '&' : e === 'quot' ? '"' : e === 'apos' ? "'" :
+      e[1] === 'x' ? String.fromCodePoint(parseInt(e.slice(2), 16)) : String.fromCodePoint(parseInt(e.slice(1), 10)));
+    const fail = m => { throw new Error('xml2Json: ' + m); };
+    const past = (mark, from) => { const e = s.indexOf(mark, from); if (e < 0) fail('"' + mark + '" missing'); return e + mark.length; };
+    const nameAt = j => { const m = /^<([^\s\/>!?]+)/.exec(s.slice(j, j + 300)); return m ? m[1] : null; };
+    function misc() {
+      for (;;) {
+        while (i < s.length && /\s/.test(s[i])) i++;
+        if (s.startsWith('<?', i)) i = past('?>', i);
+        else if (s.startsWith('<!--', i)) i = past('-->', i);
+        else if (s.startsWith('<!', i)) i = past('>', i);
+        else return;
+      }
+    }
+    function element() {
+      const name = nameAt(i);
+      if (!name) fail('an element was expected at ' + i);
+      i += 1 + name.length;
+      const attrs = {}; let hasAttrs = false;
+      const re = /\s*([^\s=\/>]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/y;
+      for (;;) {
+        re.lastIndex = i; const a = re.exec(s);
+        if (!a) break;
+        attrs[a[1]] = ent(a[2] !== undefined ? a[2] : a[3]); hasAttrs = true; i = re.lastIndex;
+      }
+      while (i < s.length && /\s/.test(s[i])) i++;
+      if (s.startsWith('/>', i)) { i += 2; return hasAttrs ? { $: attrs } : ''; }
+      if (s[i] !== '>') fail('<' + name + '> is broken');
+      i++;
+      const kids = {}; let hasKids = false; let text = '';
+      for (;;) {
+        if (i >= s.length) fail('<' + name + '> is not closed');
+        if (s.startsWith('</', i)) {
+          const e = past('>', i);
+          if (s.slice(i + 2, e - 1).trim() !== name) fail('</' + s.slice(i + 2, e - 1).trim() + '> closes <' + name + '>');
+          i = e; break;
+        }
+        if (s.startsWith('<!--', i)) { i = past('-->', i); continue; }
+        if (s.startsWith('<![CDATA[', i)) { const e = past(']]>', i); text += s.slice(i + 9, e - 3); i = e; continue; }
+        if (s.startsWith('<?', i)) { i = past('?>', i); continue; }
+        if (s[i] === '<') {
+          const n = nameAt(i); const v = element(); hasKids = true;
+          if (!(n in kids)) kids[n] = v;
+          else if (Array.isArray(kids[n])) kids[n].push(v);
+          else kids[n] = [kids[n], v];
+          continue;
+        }
+        const e = s.indexOf('<', i); const end = e < 0 ? s.length : e;
+        text += ent(s.slice(i, end)); i = end;
+      }
+      text = text.trim();
+      if (!hasKids && !hasAttrs) return text;
+      const o = {};
+      if (hasAttrs) o.$ = attrs;
+      if (text) o._ = text;
+      return Object.assign(o, kids);
+    }
+    misc();
+    const root = nameAt(i);
+    if (!root) fail('no root element');
+    const v = element();
+    return { [root]: v };
+  };
+
 
   function expect(val, msg) {
     const s = { neg: false, deep: false };
@@ -407,13 +520,75 @@ public static class ScriptRunner
     const i = st.info;
     const console = {};
     ['log', 'info', 'warn', 'error', 'debug'].forEach(l => console[l] = (...a) => N.log(l, a.map(x => typeof x === 'string' ? x : fmt(x)).join(' ')));
+    // The Runner's data row: {{variables}} see it under locals — local > data > environment > collection > globals.
+    const data = (() => { try { const d = JSON.parse(i.iterationData || '{}'); return d && typeof d === 'object' && !Array.isArray(d) ? d : {}; } catch (e) { return {}; } })();
+    const dataText = {};
+    Object.keys(data).forEach(k => { const v = data[k]; dataText[k] = v === null || v === undefined ? '' : (typeof v === 'object' ? JSON.stringify(v) : String(v)); });
+    const withData = () => JSON.stringify(Object.assign({}, dataText, st.locals));
+    st.withData = withData;
     const variables = {
-      get: k => k in st.locals ? st.locals[k] : (v => v === null ? undefined : v)(N.lookup(String(k))),
+      get: k => { k = String(k); if (k in st.locals) return st.locals[k]; if (Object.prototype.hasOwnProperty.call(dataText, k)) return dataText[k]; const v = N.lookup(k); return v === null ? undefined : v; },
       set: (k, v) => { st.locals[String(k)] = str(v); },
-      has: k => k in st.locals || N.lookup(String(k)) !== null,
+      has: k => variables.get(k) !== undefined,
       unset: k => { delete st.locals[k]; },
-      toObject: () => Object.assign({}, JSON.parse(N.varAll('globals')), JSON.parse(N.varAll('collection')), JSON.parse(N.varAll('environment')), st.locals),
-      replaceIn: t => N.replaceIn(String(t), JSON.stringify(st.locals)),
+      toObject: () => Object.assign({}, JSON.parse(N.varAll('globals')), JSON.parse(N.varAll('collection')), JSON.parse(N.varAll('environment')), dataText, st.locals),
+      replaceIn: t => N.replaceIn(String(t), withData()),
+    };
+    const iterationData = {
+      get(k) { k = String(k); return Object.prototype.hasOwnProperty.call(data, k) ? data[k] : undefined; },
+      has(k) { return Object.prototype.hasOwnProperty.call(data, String(k)); },
+      toObject() { return JSON.parse(JSON.stringify(data)); },
+      toJSON() { return JSON.parse(JSON.stringify(data)); },
+      unset(k) { delete data[String(k)]; delete dataText[String(k)]; },
+      set() {},
+      replaceIn(t) { return N.replaceIn(str(t), withData()); },
+    };
+    // pm.cookies: the response's Set-Cookie plus the jar's cookies for the request URL
+    const cookieList = (() => {
+      let list = [];
+      try { const j = JSON.parse(N.cookieAll(N.replaceIn(String(st.request.url), withData()))); if (Array.isArray(j)) list = j; } catch (e) {}
+      ((i.response && i.response.headers) || []).filter(h => String(h.name).toLowerCase() === 'set-cookie').forEach(h => {
+        String(h.value).split(/,(?=\s*[^;,=\s]+=)/).forEach(c => {
+          const first = c.split(';')[0]; const at = first.indexOf('=');
+          const name = at > 0 ? first.slice(0, at).trim() : '';
+          if (name && !list.some(x => x.name === name)) list.push({ name: name, value: first.slice(at + 1).trim() });
+        });
+      });
+      return list;
+    })();
+    const cookieJar = () => {
+      const done = (cb, err, value) => { if (typeof cb === 'function') cb(err ? new Error(err) : null, value); };
+      const urlOf = u => (u && typeof u === 'object' && typeof u.toString === 'function') ? u.toString() : String(u);
+      return {
+        set(url, name, value, cb) {
+          let opts = {};
+          if (name && typeof name === 'object') { opts = name; cb = value; value = name.value; name = name.name; }
+          const err = N.cookieSet(urlOf(url), String(name), value === undefined || value === null ? '' : String(value), JSON.stringify(opts));
+          done(cb, err || null, err ? undefined : { name: String(name), value: String(value) });
+        },
+        get(url, name, cb) {
+          const all = JSON.parse(N.cookieAll(urlOf(url)));
+          if (all === null) return done(cb, 'Cookie jar is not available here');
+          const c = all.find(x => x.name === String(name));
+          done(cb, null, c ? c.value : undefined);
+        },
+        getAll(url, cb) {
+          const all = JSON.parse(N.cookieAll(urlOf(url)));
+          if (all === null) return done(cb, 'Cookie jar is not available here');
+          done(cb, null, all);
+        },
+        unset(url, name, cb) { const err = N.cookieUnset(urlOf(url), String(name)); done(cb, err || null); },
+        clear(url, cb) { const err = N.cookieClear(urlOf(url)); done(cb, err || null); },
+      };
+    };
+    const cookies = {
+      one: n => cookieList.find(x => x.name === n), each: fn => cookieList.forEach(fn), filter: fn => cookieList.filter(fn),
+      find: fn => cookieList.find(fn), map: fn => cookieList.map(fn), idx: n => cookieList[n],
+      get: n => { const c = cookieList.find(x => x.name === n); return c ? c.value : undefined; },
+      has: n => cookieList.some(x => x.name === n),
+      toObject: () => { const o = {}; cookieList.forEach(c => { o[c.name] = c.value; }); return o; },
+      all: () => cookieList.slice(), count: () => cookieList.length,
+      jar: cookieJar,
     };
     const environment = Object.assign(scope('environment'), { name: i.environmentName || undefined });
     const response = makeResponse(i.response);
@@ -424,8 +599,16 @@ public static class ScriptRunner
       request: makeRequest(), response, test, expect,
       info: { eventName: i.kind, iteration: i.iteration, iterationCount: i.iterationCount, requestName: i.requestName || undefined, requestId: i.requestId },
       execution: { skipRequest: () => { st.skip = true; }, setNextRequest: () => {}, location: [] },
-      iterationData: { get: () => undefined, has: () => false, toObject: () => ({}) },
-      cookies: { get: () => undefined, has: () => false, toObject: () => ({}) },
+      iterationData, cookies,
+      visualizer: {
+        set(template, data, options) {
+          let json = 'null';
+          try { json = data === undefined ? 'null' : JSON.stringify(data); }
+          catch (e) { throw new Error('pm.visualizer.set: data could not be turned into JSON (' + (e && e.message !== undefined ? e.message : String(e)) + ')'); }
+          st.vis = { template: str(template), data: json === undefined ? 'null' : json };
+        },
+        clear() { st.vis = null; },
+      },
       sendRequest: (req, cb) => {
         const spec = typeof req === 'string' ? { url: req, method: 'GET', headers: [] } : {
           url: String(req.url), method: (req.method || 'GET').toUpperCase(),
@@ -433,7 +616,7 @@ public static class ScriptRunner
             : Object.entries(req.header || req.headers || {}).map(([k, v]) => ({ name: k, value: str(v) })),
           body: req.body ? (typeof req.body === 'string' ? req.body : req.body.raw !== undefined ? str(req.body.raw)
             : req.body.urlencoded ? req.body.urlencoded.map(p => encodeURIComponent(p.key) + '=' + encodeURIComponent(str(p.value))).join('&') : str(req.body)) : undefined };
-        const out = JSON.parse(N.sendRequest(JSON.stringify(spec), JSON.stringify(st.locals)));
+        const out = JSON.parse(N.sendRequest(JSON.stringify(spec), st.withData()));
         const err = out.error ? new Error(out.error) : null;
         const res = err ? undefined : makeResponse(out);
         if (typeof cb === 'function') { cb(err, res); return; }
@@ -472,7 +655,9 @@ public static class ScriptRunner
 
   G.__end = () => {
     for (const k of Object.keys(st.legacy)) st.tests.push({ name: k, passed: !!st.legacy[k], error: st.legacy[k] ? null : 'Legacy test failed', skipped: false });
-    return JSON.stringify({ request: st.request, locals: st.locals, skip: st.skip, error: st.error, tests: st.tests });
+    const out = { request: st.request, locals: st.locals, skip: st.skip, error: st.error, tests: st.tests };
+    if (st.vis !== undefined) out.vis = st.vis;
+    return JSON.stringify(out);
   };
 })(this);
 """;

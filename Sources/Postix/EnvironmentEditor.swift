@@ -2,6 +2,7 @@ import PostixCore
 import SwiftUI
 
 struct EnvironmentEditor: View {
+    @AppStorage(Features.passwordExportKey) private var passwordExport = false
     @EnvironmentObject var app: AppModel
     let environmentId: UUID
 
@@ -22,9 +23,19 @@ struct EnvironmentEditor: View {
                     }
                     .foregroundStyle(active ? Brand.green : Palette.text)
                     .buttonStyle(QuietButtonStyle())
-                    Button("Export") { ImportExport.export(env) }
-                        .buttonStyle(QuietButtonStyle())
-                        .help("Save as .postman_environment.json")
+                    if passwordExport {
+                        Menu("Export") {
+                            Button("Export (Postman)…") { ImportExport.export(env) }
+                            Button("Export with Password…") { ImportExport.exportLocked(env) }
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                        .help("Save as .postman_environment.json, or locked with a password")
+                    } else {
+                        Button("Export") { ImportExport.export(env) }
+                            .buttonStyle(QuietButtonStyle())
+                            .help("Save as .postman_environment.json")
+                    }
                 }
                 EnvTable(rows: Binding(get: { env.values }, set: { v in app.updateEnvironment(env.id) { $0.values = v } }))
                 Text("Environment scripts run before collection, folder and request scripts, for every request while the environment is active.")
@@ -89,7 +100,12 @@ struct EnvTable: View {
                     ScrollView {
                         LazyVStack(spacing: 0) {
                             ForEach($rows) { $row in
-                                rowView($row, keyWidth: keyWidth)
+                                // A view of its own, compared by value: LazyVStack asks for each row more than once,
+                                // and an unchanged row is then not built again (500 rows opened 2× slower without it).
+                                EnvRow(row: $row, keyWidth: keyWidth, allowScripts: allowScripts,
+                                       hovered: hovered == row.id, scriptOpen: openScript == row.id,
+                                       revealed: revealed.contains(row.id), actions: rowActions)
+                                    .equatable()
                                 Rectangle().fill(line).frame(height: 1)
                             }
                             HStack {
@@ -133,22 +149,64 @@ struct EnvTable: View {
 
     private var divider: some View { Rectangle().fill(line).frame(width: 1) }
 
-    private func rowView(_ row: Binding<EnvVariable>, keyWidth: CGFloat) -> some View {
-        let r = row.wrappedValue
-        return HStack(spacing: 0) {
-            Toggle("", isOn: row.enabled).labelsHidden().toggleStyle(.checkbox).frame(width: 34)
+    private var rowActions: EnvRow.Actions {
+        EnvRow.Actions(
+            hover: { id, inside in hovered = inside ? id : (hovered == id ? nil : hovered) },
+            toggleScript: { id in openScript = openScript == id ? nil : id },
+            openScript: { id in openScript = id },
+            toggleReveal: { id in if revealed.contains(id) { revealed.remove(id) } else { revealed.insert(id) } },
+            delete: { id in
+                rows.removeAll { $0.id == id }
+                if openScript == id { openScript = nil }
+            })
+    }
+}
+
+/// One row of the environment table. Equatable by what it shows, so SwiftUI rebuilds only rows that changed.
+struct EnvRow: View, Equatable {
+    @Binding var row: EnvVariable
+    let keyWidth: CGFloat
+    let allowScripts: Bool
+    let hovered: Bool
+    let scriptOpen: Bool
+    let revealed: Bool
+    let actions: Actions
+
+    struct Actions {
+        var hover: (UUID, Bool) -> Void
+        var toggleScript: (UUID) -> Void
+        var openScript: (UUID) -> Void
+        var toggleReveal: (UUID) -> Void
+        var delete: (UUID) -> Void
+    }
+
+    private static let rowHeight: CGFloat = 32
+
+    nonisolated static func == (a: EnvRow, b: EnvRow) -> Bool {
+        MainActor.assumeIsolated {
+            a.row == b.row && a.keyWidth == b.keyWidth && a.allowScripts == b.allowScripts
+                && a.hovered == b.hovered && a.scriptOpen == b.scriptOpen && a.revealed == b.revealed
+        }
+    }
+
+    private var divider: some View { Rectangle().fill(Palette.border).frame(width: 1) }
+
+    var body: some View {
+        let r = row
+        HStack(spacing: 0) {
+            Toggle("", isOn: $row.enabled).labelsHidden().toggleStyle(.checkbox).frame(width: 34)
             divider
-            TextField(r.type.isScript ? "Script name" : "Variable", text: row.key)
+            TextField(r.type.isScript ? "Script name" : "Variable", text: $row.key)
                 .padding(.horizontal, 10)
                 .frame(width: keyWidth, alignment: .leading)
             divider
-            valueCell(row)
+            valueCell
                 .padding(.horizontal, 10)
                 .frame(maxWidth: .infinity, alignment: .leading)
             divider
             Picker("", selection: Binding(get: { r.type }, set: { t in
-                row.wrappedValue.type = t
-                if t.isScript { openScript = r.id }
+                row.type = t
+                if t.isScript { actions.openScript(r.id) }
             })) {
                 ForEach(EnvValueType.allCases.filter { allowScripts || !$0.isScript }, id: \.self) { t in Text(t.title).tag(t) }
             }
@@ -156,30 +214,31 @@ struct EnvTable: View {
             .fixedSize()
             .padding(.horizontal, 8)
             .frame(width: 170, alignment: .leading)
-            Button {
-                rows.removeAll { $0.id == r.id }
-                if openScript == r.id { openScript = nil }
-            } label: { Image(systemName: "trash").font(.system(size: 11)) }
-            .buttonStyle(.borderless)
-            .foregroundStyle(.secondary)
-            .frame(width: 30)
-            .opacity(hovered == r.id ? 1 : 0)
-            .help("Delete row")
+            // Made only for the row under the pointer: an AppKit button (and its tooltip) per row cost the most.
+            if hovered {
+                Button { actions.delete(r.id) } label: { Image(systemName: "trash").font(.system(size: 11)) }
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
+                .frame(width: 30)
+                .help("Delete row")
+            } else {
+                Color.clear.frame(width: 30)
+            }
         }
         .textFieldStyle(.plain)
         .font(.system(size: 12.5, design: .monospaced))
-        .frame(height: rowHeight)
+        .frame(height: Self.rowHeight)
         .foregroundStyle(r.enabled ? Color.primary : Color.secondary)
-        .background(openScript == r.id ? Brand.accent.opacity(0.08) : (hovered == r.id ? Palette.hover : Color.clear))
-        .onHover { hovered = $0 ? r.id : (hovered == r.id ? nil : hovered) }
+        .background(scriptOpen ? Brand.accent.opacity(0.08) : (hovered ? Palette.hover : Color.clear))
+        .onHover { actions.hover(r.id, $0) }
     }
 
     @ViewBuilder
-    private func valueCell(_ row: Binding<EnvVariable>) -> some View {
-        let r = row.wrappedValue
+    private var valueCell: some View {
+        let r = row
         switch r.type {
         case .preScript, .postScript:
-            Button { openScript = openScript == r.id ? nil : r.id } label: {
+            Button { actions.toggleScript(r.id) } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "curlybraces")
                     let lines = r.value.isEmpty ? 0 : r.value.components(separatedBy: "\n").count
@@ -193,19 +252,17 @@ struct EnvTable: View {
             .buttonStyle(.plain)
         case .secret:
             HStack(spacing: 6) {
-                if revealed.contains(r.id) {
-                    TextField("Value", text: row.value)
+                if revealed {
+                    TextField("Value", text: $row.value)
                 } else {
-                    SecureField("Value", text: row.value)
+                    SecureField("Value", text: $row.value)
                 }
-                Button {
-                    if revealed.contains(r.id) { revealed.remove(r.id) } else { revealed.insert(r.id) }
-                } label: { Image(systemName: revealed.contains(r.id) ? "eye.slash" : "eye").font(.system(size: 11)) }
+                Button { actions.toggleReveal(r.id) } label: { Image(systemName: revealed ? "eye.slash" : "eye").font(.system(size: 11)) }
                 .buttonStyle(.borderless)
                 .foregroundStyle(.secondary)
             }
         case .default:
-            TextField("Value", text: row.value)
+            TextField("Value", text: $row.value)
         }
     }
 

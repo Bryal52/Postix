@@ -19,6 +19,7 @@ extension RequestCollection {
         guard let info = obj["info"] as? [String: Any], let items = obj["item"] as? [Any] else { throw CollectionImportError.notCollection }
         self.init(name: (info["name"] as? String) ?? "Collection")
         if let s = info["_postman_id"] as? String, let u = UUID(uuidString: s) { id = u }
+        description = PM.description(info["description"])
         variables = (obj["variable"] as? [[String: Any]] ?? []).map {
             KV(PM.text($0["key"]), PM.text($0["value"]), enabled: !(($0["disabled"] as? Bool) ?? false))
         }
@@ -30,7 +31,8 @@ extension RequestCollection {
 
     public func postmanJSON() throws -> Data {
         var obj: [String: Any] = [
-            "info": ["_postman_id": id.uuidString.lowercased(), "name": name, "schema": Self.schemaV21],
+            "info": ["_postman_id": id.uuidString.lowercased(), "name": name, "schema": Self.schemaV21]
+                .merging(description.isEmpty ? [:] : ["description": description]) { a, _ in a },
             "item": items.map(PM.export),
         ]
         if !variables.isEmpty {
@@ -65,6 +67,13 @@ enum PM {
         }
     }
 
+    /// A description is a string, or {"content": "...", "type": "text/markdown"}.
+    static func description(_ any: Any?) -> String {
+        if let s = any as? String { return s }
+        if let o = any as? [String: Any] { return text(o["content"]) }
+        return ""
+    }
+
     static func item(_ any: Any, inherited: RequestAuth) -> CollectionItem? {
         guard let o = any as? [String: Any] else { return nil }
         let name = (o["name"] as? String) ?? "Untitled"
@@ -73,11 +82,21 @@ enum PM {
             let auth = Self.auth(o["auth"]) ?? inherited
             var f = Folder(name: name, scripts: scripts(o["event"]), items: children.compactMap { item($0, inherited: auth) })
             if let id { f.id = id }
+            f.description = description(o["description"])
             return .folder(f)
         }
         guard let reqAny = o["request"] else { return nil }
         var r = SavedRequest(name: name, spec: request(reqAny, inherited: inherited), scripts: scripts(o["event"]))
+        // Postix's own gRPC requests ride along under a key Postman ignores.
+        if let g = o["postixGrpc"], let d = try? JSONSerialization.data(withJSONObject: g), let spec = try? JSONDecoder().decode(GrpcSpec.self, from: d) {
+            r.spec.grpc = spec
+            r.spec.method = "GRPC"
+        }
         if let id { r.id = id }
+        r.examples = examples(o["response"], fallback: r.spec)
+        // Postman keeps a request's description on its "request"; some exports put it on the item.
+        r.description = description((reqAny as? [String: Any])?["description"])
+        if r.description.isEmpty { r.description = description(o["description"]) }
         if let pbb = o["protocolProfileBehavior"] as? [String: Any] {
             if let f = pbb["followRedirects"] as? Bool { r.spec.settings.followRedirects = f }
             if let s = pbb["strictSSL"] as? Bool { r.spec.settings.verifySSL = s }
@@ -146,11 +165,49 @@ enum PM {
         case "apikey":
             a.type = .apiKey; a.apiKey = get("key"); a.apiValue = get("value")
             a.apiInHeader = get("in") != "query"
+        case "digest": a.type = .digest; a.username = get("username"); a.password = get("password")
+        case "jwt":
+            a.type = .jwt
+            a.jwtAlgorithm = JWTAlgorithm(rawValue: get("algorithm").uppercased()) ?? .hs256
+            a.jwtSecret = get("secret"); a.jwtSecretBase64 = get("isSecretBase64Encoded") == "true"
+            a.jwtPrivateKey = get("privateKey")
+            if !get("payload").isEmpty { a.jwtPayload = get("payload") }
+            if !get("header").isEmpty { a.jwtHeader = get("header") }
+            a.jwtInHeader = get("addTokenTo") != "queryParam"
+            if !get("headerPrefix").isEmpty || get("addTokenTo") == "header" { a.jwtHeaderPrefix = get("headerPrefix") }
+            if !get("queryParamKey").isEmpty { a.jwtQueryKey = get("queryParamKey") }
+        case "ntlm":
+            a.type = .ntlm; a.username = get("username"); a.password = get("password")
+            a.ntlmDomain = get("domain"); a.ntlmWorkstation = get("workstation")
+        case "awsv4":
+            a.type = .awsV4; a.awsAccessKey = get("accessKey"); a.awsSecretKey = get("secretKey")
+            if !get("region").isEmpty { a.awsRegion = get("region") }
+            if !get("service").isEmpty { a.awsService = get("service") }
+            a.awsSessionToken = get("sessionToken")
+        case "oauth2":
+            a.type = .oauth2
+            switch get("grant_type") {
+            case "client_credentials": a.oauthGrant = .clientCredentials
+            case "password_credentials": a.oauthGrant = .password
+            default: a.oauthGrant = .authorizationCode
+            }
+            a.oauthPKCE = get("grant_type") == "authorization_code_with_pkce" || get("grant_type").isEmpty
+            a.oauthAuthURL = get("authUrl"); a.oauthTokenURL = get("accessTokenUrl")
+            if !get("redirect_uri").isEmpty { a.oauthCallbackURL = get("redirect_uri") }
+            a.oauthClientId = get("clientId"); a.oauthClientSecret = get("clientSecret"); a.oauthScope = get("scope")
+            a.oauthClientAuthHeader = get("client_authentication") != "body"
+            if !get("headerPrefix").isEmpty { a.oauthHeaderPrefix = get("headerPrefix") }
+            a.username = get("username"); a.password = get("password")
         case "noauth": a.type = .none
         case "inherit": return nil
-        default: return nil   // oauth2, digest…: not supported, fall back to the parent's
+        default: return nil   // ntlm, hawk…: not supported, fall back to the parent's
         }
         return a
+    }
+
+    /// Postman's auth parameter list, keys sorted (a stable file).
+    static func pairs(_ d: [String: String]) -> [[String: Any]] {
+        d.keys.sorted().map { ["key": $0, "value": d[$0]!, "type": "string"] }
     }
 
     static func scripts(_ any: Any?) -> Scripts {
@@ -183,14 +240,19 @@ enum PM {
         switch item {
         case .folder(let f):
             var o: [String: Any] = ["name": f.name, "id": f.id.uuidString.lowercased(), "item": f.items.map(export)]
+            if !f.description.isEmpty { o["description"] = f.description }
             let ev = events(f.scripts)
             if !ev.isEmpty { o["event"] = ev }
             return o
         case .request(let r):
-            var o: [String: Any] = ["name": r.name, "id": r.id.uuidString.lowercased(), "request": export(r.spec)]
+            var req = export(r.spec)
+            if !r.description.isEmpty { req["description"] = r.description }
+            var o: [String: Any] = ["name": r.name, "id": r.id.uuidString.lowercased(), "request": req]
             let ev = events(r.scripts)
             if !ev.isEmpty { o["event"] = ev }
             o["protocolProfileBehavior"] = ["followRedirects": r.spec.settings.followRedirects, "strictSSL": r.spec.settings.verifySSL]
+            if !r.examples.isEmpty { o["response"] = r.examples.map(export(example:)) }
+            if let g = r.spec.grpc, let d = try? JSONEncoder().encode(g), let j = try? JSONSerialization.jsonObject(with: d) { o["postixGrpc"] = j }
             return o
         }
     }
@@ -216,6 +278,27 @@ enum PM {
         case .apiKey: o["auth"] = ["type": "apikey", "apikey": [["key": "key", "value": a.apiKey, "type": "string"],
                                                                ["key": "value", "value": a.apiValue, "type": "string"],
                                                                ["key": "in", "value": a.apiInHeader ? "header" : "query", "type": "string"]]]
+        case .digest: o["auth"] = ["type": "digest", "digest": Self.pairs(["username": a.username, "password": a.password])]
+        case .jwt: o["auth"] = ["type": "jwt", "jwt": Self.pairs(["algorithm": a.jwtAlgorithm.rawValue, "secret": a.jwtSecret,
+                                                                   "isSecretBase64Encoded": a.jwtSecretBase64 ? "true" : "false",
+                                                                   "privateKey": a.jwtPrivateKey, "payload": a.jwtPayload, "header": a.jwtHeader,
+                                                                   "addTokenTo": a.jwtInHeader ? "header" : "queryParam",
+                                                                   "headerPrefix": a.jwtHeaderPrefix, "queryParamKey": a.jwtQueryKey])]
+        case .ntlm: o["auth"] = ["type": "ntlm", "ntlm": Self.pairs(["username": a.username, "password": a.password,
+                                                                     "domain": a.ntlmDomain, "workstation": a.ntlmWorkstation])]
+        case .awsV4: o["auth"] = ["type": "awsv4", "awsv4": Self.pairs(["accessKey": a.awsAccessKey, "secretKey": a.awsSecretKey, "region": a.awsRegion,
+                                                                         "service": a.awsService, "sessionToken": a.awsSessionToken])]
+        case .oauth2:
+            let grant: String
+            switch a.oauthGrant {
+            case .clientCredentials: grant = "client_credentials"
+            case .password: grant = "password_credentials"
+            case .authorizationCode: grant = a.oauthPKCE ? "authorization_code_with_pkce" : "authorization_code"
+            }
+            o["auth"] = ["type": "oauth2", "oauth2": Self.pairs(["grant_type": grant, "authUrl": a.oauthAuthURL, "accessTokenUrl": a.oauthTokenURL,
+                                                                 "redirect_uri": a.oauthCallbackURL, "clientId": a.oauthClientId, "clientSecret": a.oauthClientSecret,
+                                                                 "scope": a.oauthScope, "client_authentication": a.oauthClientAuthHeader ? "header" : "body",
+                                                                 "headerPrefix": a.oauthHeaderPrefix, "username": a.username, "password": a.password])]
         }
         let b = s.body
         switch b.mode {

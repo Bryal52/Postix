@@ -52,8 +52,13 @@ enum UICheck {
             host = NSHostingView(rootView: AnyView(view.environmentObject(model).frame(width: size.width, height: size.height)))
             host.frame = NSRect(origin: .zero, size: size)
             // The same chrome as the real window: hidden, transparent title bar with traffic lights over the content.
-            window = NSWindow(contentRect: host.frame, styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
-                              backing: .buffered, defer: false)
+            window = OffscreenWindow(contentRect: host.frame, styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                                     backing: .buffered, defer: false)
+            // Never on the user's screen: macOS pulls a titled window back onto a display when it's shown,
+            // so OffscreenWindow refuses that, and the window is fully transparent anyway.
+            window.setFrameOrigin(NSPoint(x: -20000, y: -20000))
+            window.alphaValue = 0
+            window.collectionBehavior = [.transient, .ignoresCycle]
             window.titlebarAppearsTransparent = true
             window.titleVisibility = .hidden
             window.contentView = host
@@ -100,7 +105,7 @@ enum UICheck {
             if !window.isVisible {
                 _ = NSApplication.shared
                 NSApp.setActivationPolicy(.accessory)
-                window.setFrameOrigin(NSPoint(x: -20000, y: -20000))   // a real window, just off screen
+                window.setFrameOrigin(NSPoint(x: -20000, y: -20000))   // a real window, off screen and transparent (see init)
                 window.orderFrontRegardless()
                 window.makeKey()
                 spin(0.4)
@@ -153,6 +158,43 @@ enum UICheck {
         let logDir = URL(fileURLWithPath: dir).appendingPathComponent("logs")
         try? FileManager.default.removeItem(at: logDir)
         Log.enableFile(LogFile(directory: logDir))
+        // The checks below predate Offline mode and reach fake hosts (id.test, api.test) through fakes: run them Online.
+        // networkModeChecks switches to Offline itself.
+        NetworkMode.isOnline = true
+        // POSTIX_UI_CHECK=stress runs only the timings, for profiling.
+        if ProcessInfo.processInfo.environment["POSTIX_UI_CHECK"] == "docs" {
+            docsChecks(shot: shot)
+            print("ui-check: \(passed) passed, \(failures) failed")
+            return failures == 0 ? 0 : 1
+        }
+        if ProcessInfo.processInfo.environment["POSTIX_UI_CHECK"] == "flags" {
+            featureFlagChecks(shot: shot)
+            print("ui-check: \(passed) passed, \(failures) failed")
+            return failures == 0 ? 0 : 1
+        }
+        if ProcessInfo.processInfo.environment["POSTIX_UI_CHECK"] == "grpc" {
+            grpcChecks(shot: shot)
+            print("ui-check: \(passed) passed, \(failures) failed")
+            return failures == 0 ? 0 : 1
+        }
+        if ProcessInfo.processInfo.environment["POSTIX_UI_CHECK"] == "authdata" {
+            authChecks(shot: shot)
+            runnerDataChecks(shot: shot)
+            print("ui-check: \(passed) passed, \(failures) failed")
+            return failures == 0 ? 0 : 1
+        }
+        if ProcessInfo.processInfo.environment["POSTIX_UI_CHECK"] == "search" {
+            searchCompareChecks(shot: shot)
+            examplesChecks(shot: shot)
+            networkModeChecks(shot: shot)
+            print("ui-check: \(passed) passed, \(failures) failed")
+            return failures == 0 ? 0 : 1
+        }
+        if ProcessInfo.processInfo.environment["POSTIX_UI_CHECK"] == "stress" {
+            stress(ws: ws, shot: shot)
+            print("ui-check: \(passed) passed, \(failures) failed")
+            return failures == 0 ? 0 : 1
+        }
 
         // 1. Request tab: typing in the URL, pasting a curl, typing the body, Send, Save
         do {
@@ -230,6 +272,7 @@ enum UICheck {
             w.snapshot(shot("03-sent"))
 
             // ⌘S on an unsaved request asks where; then save into a folder
+            expect(app.tab(empty.id)?.isUnsaved == true, "a free request shows * in its tab")
             app.save(empty.id)
             expect(app.saveAsTab == empty.id, "Save on a free request asks where")
             app.save(empty.id, as: "New Payment", collection: coll.id, folder: folder.id)
@@ -238,11 +281,12 @@ enum UICheck {
             expect(saved?.source?.collectionId == coll.id && saved?.isDirty == false, "saved into the collection")
             expect(app.workspace.collections[0].path(to: saved!.source!.requestId)?.folders.map(\.name) == ["Payments"], "saved into the folder")
             expect(saved?.customName == "New Payment", "tab takes the name")
+            expect(saved?.isUnsaved == false, "saved: no * in the tab")
             // Edit → dirty → ⌘S → clean, collection updated
             w.type("https://api.test/pay2", into: w.field(placeholder: "Enter URL or paste curl"))
-            expect(app.tab(empty.id)?.isDirty == true, "edit makes it dirty")
+            expect(app.tab(empty.id)?.isDirty == true && app.tab(empty.id)?.isUnsaved == true, "edit makes it dirty: * in the tab")
             app.save(empty.id)
-            expect(app.tab(empty.id)?.isDirty == false, "⌘S clears dirty")
+            expect(app.tab(empty.id)?.isDirty == false && app.tab(empty.id)?.isUnsaved == false, "⌘S clears dirty and the *")
             if case .request(let r)? = app.workspace.collections[0].item(saved!.source!.requestId) {
                 expect(r.spec.url == "https://api.test/pay2", "collection has the edit")
             } else { expect(false, "saved request exists") }
@@ -283,6 +327,180 @@ enum UICheck {
                 VariableHover.hide()
                 expect(VariableHover.shownCard == nil, "hover card hidden")
             } else { expect(false, "hover hit at the first variable") }
+        }
+
+        // 1d. Undefined {{variable}}: the card offers "Add variable…"; a selected value can be "Set as Variable…"
+        do {
+            SetAsVariableMenu.install()
+            let keepAsk = AddVariable.ask
+            defer { AddVariable.ask = keepAsk }
+            for dark in [false, true] {
+                let t = RequestTab()
+                let app = AppModel(preview: ws, tabs: [t], transport: server)
+                let w = Win(ContentView(), model: app, dark: dark)
+                spin()
+                let f = w.field(placeholder: "Enter URL or paste curl")
+                w.type("{{base}}/pay?id={{nope}}&amount=100000", into: f)
+                w.window.makeFirstResponder(nil); spin()
+                var hitNope: VariableHover.Hit?
+                if let f {
+                    for x in stride(from: 0.0, to: f.bounds.width, by: 2) {
+                        if let h = VariableHover.hit(in: w.window, at: f.convert(NSPoint(x: x, y: f.bounds.midY), to: nil)), h.name == "nope" { hitNope = h; break }
+                    }
+                }
+                if let h = hitNope {
+                    VariableHover.show(h, in: w.window)
+                    expect(VariableHover.cardTakesClicks, "undefined variable: the card has Add variable… (\(dark ? "dark" : "light"))")
+                    if let card = VariableHover.shownCard, let rep = card.bitmapImageRepForCachingDisplay(in: card.bounds) {
+                        card.cacheDisplay(in: card.bounds, to: rep)
+                        try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: shot("01e-hover-add-\(dark ? "dark" : "light")")))
+                    }
+                    VariableHover.hide()
+                } else { expect(false, "undefined variable found under the mouse") }
+                if dark { continue }
+                // a defined variable's card takes no clicks
+                if let f, let h = VariableHover.hit(in: w.window, at: f.convert(NSPoint(x: 20, y: f.bounds.midY), to: nil)) {
+                    VariableHover.show(h, in: w.window)
+                    expect(!VariableHover.cardTakesClicks, "defined variable: the card is display only")
+                    VariableHover.hide()
+                }
+                var asked: (String, String, [String])?
+                AddVariable.ask = { title, name, value, targets in
+                    asked = (name, value, targets.map(\.1))
+                    return .init(name: name.isEmpty ? "nope" : name, value: value.isEmpty ? "42" : value, target: targets[0].0)
+                }
+                app.addUndefinedVariable("nope")
+                expect(asked?.0 == "nope" && asked?.2.first == "Environment · Dev" && asked?.2.last == "Globals", "add variable: name given, targets listed: \(asked.map { "\($0.2)" } ?? "-")")
+                expect(VariableHover.provider?("nope").value == "42" && VariableHover.provider?("nope").scope == "Environment · Dev", "add variable: saved in the environment")
+                // Set as Variable…: select 100000 in the URL, right-click, save, the URL uses {{amount}}
+                if let f {
+                    w.window.makeFirstResponder(f); spin(0.3)
+                    if let ed = f.currentEditor() as? NSTextView, (ed.string as NSString).range(of: "100000").location != NSNotFound {
+                        let r = (ed.string as NSString).range(of: "100000")
+                        ed.setSelectedRange(r)
+                        let ev = NSEvent.mouseEvent(with: .rightMouseDown, location: ed.convert(NSPoint(x: 10, y: 5), to: nil), modifierFlags: [], timestamp: 0,
+                                                    windowNumber: w.window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)
+                        let menu = ev.flatMap { ed.menu(for: $0) }
+                        expect(menu?.items.first?.title == "Set as Variable…", "right-click on a selection offers Set as Variable…")
+                        ed.setSelectedRange(r)   // the synthetic right-click above moved the caret
+                        app.setAsVariable(in: ed)
+                        spin(0.2)
+                        expect(asked?.0 == "amount" && asked?.1 == "100000", "set as variable: name from the query, value from the selection: \(asked.map { "\($0.0)=\($0.1)" } ?? "-")")
+                        expect(ed.string.hasSuffix("amount={{amount}}") && VariableHover.provider?("amount").value == "100000", "set as variable: selection replaced by {{amount}}: \(ed.string)")
+                        w.window.makeFirstResponder(nil); spin(0.2)
+                        expect(app.tab(app.selectedId)?.spec.url.hasSuffix("amount={{amount}}") == true, "set as variable: the request's URL changed too")
+                    } else { expect(false, "URL field editing: \((f.currentEditor() as? NSTextView)?.string ?? "no editor")") }
+                }
+            }
+        }
+
+        // 1e. OAuth 2.0, code snippets, XML, OpenAPI import
+        do {
+            final class Seen: @unchecked Sendable { var tokenBodies: [String] = [] }
+            let seen = Seen()
+            let idp = MockTransport { req in
+                if req.url?.path == "/token" {
+                    let body = String(decoding: req.httpBody ?? Data(), as: UTF8.self)
+                    seen.tokenBodies.append(body)
+                    return HTTPResponse(status: 200, headers: [], body: Data(#"{"access_token":"ACCESS-123456","expires_in":3600,"refresh_token":"R"}"#.utf8), durationMs: 2)
+                }
+                return HTTPResponse(status: 200, headers: [Header("Content-Type", "application/xml")],
+                                    body: Data(#"<?xml version="1.0"?><r><a>1</a><b x="2"/></r>"#.utf8), durationMs: 5)
+            }
+            var t = RequestTab()
+            t.spec.url = "{{base}}/me"
+            t.spec.auth.type = .oauth2; t.spec.auth.oauthGrant = .clientCredentials
+            t.spec.auth.oauthTokenURL = "https://id.test/token"; t.spec.auth.oauthClientId = "postix"; t.spec.auth.oauthScope = "read"
+            t.editor = .auth
+            for dark in [false, true] {
+                let app = AppModel(preview: ws, tabs: [t], transport: idp)
+                let w = Win(ContentView(), model: app, dark: dark)
+                spin()
+                if !dark {
+                    expect(app.oauthToken(t.spec.auth) == nil, "OAuth: no token at first")
+                    var got: OAuthToken?
+                    let task = Task { @MainActor in got = try? await app.getNewAccessToken(t.spec.auth) }
+                    spin(1.0) { got != nil }
+                    _ = task
+                    expect(got?.accessToken == "ACCESS-123456" && app.oauthToken(t.spec.auth)?.accessToken == "ACCESS-123456"
+                           && seen.tokenBodies.last?.contains("grant_type=client_credentials") == true, "OAuth: Get New Access Token (client credentials)")
+                    spin(0.3)
+                }
+                w.snapshot(shot("33-oauth2-\(dark ? "dark" : "light")"))
+                if !dark {
+                    // Send uses the token; the XML answer is shown pretty
+                    let sendBefore = fieldFrame(w.window.contentView!, value: "{{base}}/me")
+                    app.send(app.selectedId)
+                    spin(1.0) { app.executions[app.selectedId]?.response != nil }
+                    spin(0.3)
+                    // Found by hand: with a response the OAuth form was taller than its pane and pushed
+                    // the whole request header up over the tab strip. The form scrolls now; nothing moves.
+                    let sendAfter = fieldFrame(w.window.contentView!, value: "{{base}}/me")
+                    expect(sendBefore != nil && sendBefore == sendAfter, "OAuth form scrolls instead of pushing the URL bar up: \(String(describing: sendBefore)) → \(String(describing: sendAfter))")
+                    w.snapshot(shot("33b-oauth2-with-response"))
+                    let ex = app.executions[app.selectedId]
+                    expect(ex?.sent?.headers.contains(Header("Authorization", "Bearer ACCESS-123456")) == true, "OAuth: Send adds the token")
+                    if let ex, let r = ex.response {
+                        let e = BodyCache.get(ex.id, r.body)
+                        expect(e.pretty == "<?xml version=\"1.0\"?>\n<r>\n  <a>1</a>\n  <b x=\"2\"/>\n</r>", "XML response shown pretty: \(e.pretty)")
+                    }
+                    app.clearOAuthToken(t.spec.auth)
+                    expect(app.oauthToken(t.spec.auth) == nil, "OAuth: Clear forgets the token")
+                }
+            }
+            // Authorization code: a real loopback listener; the "browser" follows the redirect itself
+            do {
+                let keepOpen = OAuthBrowser.open
+                defer { OAuthBrowser.open = keepOpen }
+                let port = Int.random(in: 49_500...60_500)
+                var a = t.spec.auth
+                a.oauthGrant = .authorizationCode; a.oauthAuthURL = "https://id.test/authorize"; a.oauthCallbackURL = "http://127.0.0.1:\(port)/cb"
+                var opened: URL?
+                OAuthBrowser.open = { url in
+                    opened = url
+                    let q = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+                    let state = q.first { $0.name == "state" }?.value ?? ""
+                    let cb = URL(string: "http://127.0.0.1:\(port)/cb?code=CODE-9&state=\(state)")!
+                    URLSession.shared.dataTask(with: cb).resume()
+                }
+                let app = AppModel(preview: ws, tabs: [t], transport: idp)
+                var got: OAuthToken?; var failure: String?
+                let task = Task { @MainActor in
+                    do { got = try await app.getNewAccessToken(a) } catch { failure = error.localizedDescription }
+                }
+                spin(5) { got != nil || failure != nil }
+                _ = task
+                let body = seen.tokenBodies.last ?? ""
+                expect(opened?.absoluteString.contains("code_challenge=") == true && got?.accessToken == "ACCESS-123456"
+                       && body.contains("grant_type=authorization_code") && body.contains("code=CODE-9") && body.contains("code_verifier="),
+                       "OAuth: authorization code with PKCE through the loopback redirect: \(failure ?? body)")
+            }
+            // Generate Code…
+            var c = RequestTab()
+            c.spec.method = "POST"; c.spec.url = "{{base}}/pay"; c.spec.auth.type = .bearer; c.spec.auth.token = "{{token}}"
+            c.spec.body.mode = .raw; c.spec.body.raw = "{\"amount\": 100}"
+            for dark in [false, true] {
+                let app = AppModel(preview: ws, tabs: [c], transport: idp)
+                CodeSnippetSheet.languageForCheck = .javaOkHttp
+                let sheet = CodeSnippetSheet(tab: c)
+                let w = Win(sheet, model: app, size: NSSize(width: 780, height: 500), dark: dark)
+                spin(0.4)
+                w.snapshot(shot("34-code-\(dark ? "dark" : "light")"))
+                if !dark {
+                    let code = CodeSnippetSheet(tab: c).environmentObject(app)
+                    _ = code
+                    let generated = CodeGen.code(CodeRequest(c.spec, fill: { app.variableStore(for: c).replaceIn($0) }), .javaOkHttp)
+                    expect(generated.contains("https://api.test/pay") && generated.contains(".method(\"POST\", body)"), "Generate Code: OkHttp with variables filled")
+                }
+            }
+            CodeSnippetSheet.languageForCheck = nil
+            // Import an OpenAPI file
+            let app = AppModel(preview: ws, tabs: [RequestTab()], transport: idp)
+            let before = app.workspace.collections.count
+            let spec = "openapi: 3.0.0\ninfo:\n  title: Tiny API\nservers:\n  - url: https://tiny.test\npaths:\n  /ping:\n    get:\n      summary: Ping\n"
+            let result = ImportExport.importText(Data(spec.utf8), into: app)
+            expect(app.workspace.collections.count == before + 1 && app.workspace.collections.last?.name == "Tiny API"
+                   && app.workspace.collections.last?.allRequests.first?.spec.url == "{{baseUrl}}/ping", "import: OpenAPI YAML becomes a collection: \(result)")
         }
 
         // 2. A request from a collection: variables, env/collection scripts, results back into the tables
@@ -514,6 +732,87 @@ enum UICheck {
             }
         }
 
+        // 8d. Lock: nothing of the workspace is drawn while locked; password files import after the password
+        do {
+            for dark in [false, true] {
+                let app = AppModel(preview: ws, tabs: [], transport: server)
+                app.open(request: pay.id, in: coll.id)
+                app.lock()
+                let w = Win(ContentView(), model: app, dark: dark)
+                w.snapshot(shot("31-locked-\(dark ? "dark" : "light")"))
+                expect(app.locked && w.all(NSTextField.self).allSatisfy { !$0.stringValue.contains("pay") && !$0.stringValue.contains("Bank") },
+                       "locked: no request, collection or URL in the window (\(dark ? "dark" : "light"))")
+                app.unlock()
+                spin(0.3)
+                expect(!app.locked && w.all(NSTextField.self).contains { $0.stringValue.contains("{{base}}/pay") }, "unlocked: the request is back")
+            }
+            let keepAsk = ImportExport.askPassword
+            defer { ImportExport.askPassword = keepAsk }
+            let app = AppModel(preview: ws, tabs: [], transport: server)
+            let json = (try? RequestCollection(name: "Locked Coll", items: [.request(pay)]).postmanJSON()) ?? Data()
+            let locked = (try? PasswordFile.lock(json, password: "long enough 1", iterations: 20_000)) ?? ""
+            expect(ImportExport.lockedFileName("Bank.postman_collection.json") == "Bank.postman_collection.postix", "locked export file name")
+            ImportExport.askPassword = { _, _, _ in "wrong password!" }
+            if case .failure(let e) = ImportExport.importText(Data(locked.utf8), into: app) {
+                expect(e.localizedDescription.contains("Wrong password"), "locked import: wrong password message")
+            } else { expect(false, "locked import: wrong password refused") }
+            ImportExport.askPassword = { _, _, _ in nil }
+            if case .success = ImportExport.importText(Data(locked.utf8), into: app) { expect(false, "locked import: cancelled") }
+            ImportExport.askPassword = { _, _, _ in "long enough 1" }
+            let before = app.workspace.collections.count
+            let r = ImportExport.importText(Data(locked.utf8), into: app)
+            expect((try? r.get()) != nil && app.workspace.collections.count == before + 1 && app.workspace.collections.last?.name == "Locked Coll",
+                   "locked import: opens with the password")
+        }
+
+        // 8f. Line numbers: the empty line after a final newline gets its number too
+        do {
+            var body = "{\n  \"amount\": 100000\n}\n"
+            let binding = Binding(get: { body }, set: { body = $0 })
+            let app = AppModel(preview: ws, tabs: [], transport: server)
+            let w = Win(CodeEditor(text: binding, editable: true, language: .json, lineNumbers: true), model: app, size: NSSize(width: 500, height: 300))
+            func numbers() -> [Int] {
+                guard let g = w.all(FoldGutter.self).first else { return [] }
+                g.display()
+                return g.drawnNumbers
+            }
+            expect(numbers() == [1, 2, 3, 4], "line numbers: the empty last line is numbered: \(numbers())")
+            if let tv = w.all(NSTextView.self).first {
+                w.window.makeFirstResponder(tv)
+                tv.setSelectedRange(NSRange(location: (tv.string as NSString).length, length: 0))
+                tv.insertNewline(nil)
+                spin(0.2)
+                expect(numbers() == [1, 2, 3, 4, 5], "line numbers: Return adds the next number at once: \(numbers())")
+            } else { expect(false, "line numbers: editor found") }
+            var empty = ""
+            let w2 = Win(CodeEditor(text: Binding(get: { empty }, set: { empty = $0 }), editable: true, language: .json, lineNumbers: true), model: app, size: NSSize(width: 500, height: 200))
+            if let g = w2.all(FoldGutter.self).first { g.display(); expect(g.drawnNumbers == [1], "line numbers: an empty editor shows 1: \(g.drawnNumbers)") }
+        }
+
+        // 8e. Settings → Features: everything off by default; the switches change the menus and the lock
+        do {
+            let d = UserDefaults.standard
+            let keys = [Features.encryptFilesKey, Features.passwordExportKey, Features.appLockKey, AppLock.key]
+            let saved = keys.map { d.object(forKey: $0) }
+            defer { for (k, v) in zip(keys, saved) { d.set(v, forKey: k) } }
+            for k in keys { d.removeObject(forKey: k) }
+            expect(!Features.encryptFiles && !Features.passwordExport && !Features.appLock, "features: all off by default")
+            for dark in [false, true] {
+                let app = AppModel(preview: ws, tabs: [], transport: server)
+                let w = Win(FeaturesView().background(Palette.page), model: app, size: NSSize(width: 540, height: 640), dark: dark)
+                w.snapshot(shot("32-features-\(dark ? "dark" : "light")"))
+                let sw = w.all(NSSwitch.self)
+                expect(sw.count >= 3 && sw.prefix(3).allSatisfy { $0.state == .off }, "features: the three security switches, all off (\(dark ? "dark" : "light"))")
+            }
+            d.set(true, forKey: AppLock.key)
+            expect(!AppLock.enabled, "features: the lock stays off while its feature is off")
+            d.set(true, forKey: Features.appLockKey)
+            expect(AppLock.enabled, "features: the lock works once its feature is on")
+            let app = AppModel(preview: ws, tabs: [], transport: server)
+            app.setEncryptFiles(true)
+            expect(Features.encryptFiles, "features: encryption switch stored")
+        }
+
         // 8c. "Report a bug": the corner button pulses with a hint until it's seen; a click opens the report
         do {
             let defaults = UserDefaults.standard
@@ -626,6 +925,17 @@ enum UICheck {
             expect(app.workspace.flows.isEmpty && !app.tabs.contains { $0.kind == .flow(fid) }, "delete flow closes its tab")
         }
 
+        visualizerChecks(shot: shot)
+        searchCompareChecks(shot: shot)
+        examplesChecks(shot: shot)
+        authChecks(shot: shot)
+        runnerDataChecks(shot: shot)
+        grpcChecks(shot: shot)
+        featureFlagChecks(shot: shot)
+        networkModeChecks(shot: shot)
+        docsChecks(shot: shot)
+        networkChecks(shot: shot)
+
         // 12. Stress: lots of tabs and data. Nothing slides out of place, nothing takes long to draw.
         stress(ws: ws, shot: shot)
 
@@ -692,7 +1002,7 @@ enum UICheck {
         timed("open a window with 120 tabs", limit: 3000) { w = Win(ContentView(), model: app) }
 
         func checkStrip(_ what: String) {
-            spin(0.3)
+            spin(0.5)
             let frames = TabStrip.lastFrames, width = TabStrip.lastWidth
             guard let plus = frames[TabStrip.plusId] else { expect(false, "\(what): + button laid out"); return }
             expect(plus.minX >= 0 && plus.maxX <= width + 0.5, "\(what): + inside the strip (x \(Int(plus.minX))–\(Int(plus.maxX)) of \(Int(width)))")
@@ -741,7 +1051,9 @@ enum UICheck {
         let wf = Win(ContentView(), model: few)
         spin(0.3)
         if let plus = TabStrip.lastFrames[TabStrip.plusId], let last = TabStrip.lastFrames[tabs[2].id] {
-            expect(plus.minX - last.maxX < 20, "few tabs: + right after the last tab (gap \(Int(plus.minX - last.maxX)))")
+            // The + sign itself sits about 10 pt after the tab's edge (it was 20 and looked detached).
+            let gap = plus.midX - 6.5 - last.maxX
+            expect(gap >= 5 && gap <= 12, "few tabs: + right after the last tab (sign \(Int(gap)) pt from the tab)")
         } else { expect(false, "few tabs laid out") }
         wf.snapshot(shot("33-stress-few-tabs"))
 
@@ -773,4 +1085,16 @@ enum UICheck {
         app.sidebar = .environments
         _ = w.field(placeholder: "x")
     }
+}
+
+/// The window frame of the first text field showing `value` (SwiftUI's TextField is an NSTextField underneath).
+@MainActor func fieldFrame(_ v: NSView, value: String) -> NSRect? {
+    if let f = v as? NSTextField, f.stringValue == value { return f.convert(f.bounds, to: nil) }
+    for c in v.subviews { if let r = fieldFrame(c, value: value) { return r } }
+    return nil
+}
+
+/// A ui-check window that stays where it's put (off screen) instead of being moved onto a display.
+final class OffscreenWindow: NSWindow {
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
 }

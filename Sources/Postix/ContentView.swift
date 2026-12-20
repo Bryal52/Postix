@@ -3,11 +3,24 @@ import SwiftUI
 
 struct ContentView: View {
     @EnvironmentObject var app: AppModel
+    @ObservedObject private var flags = FeatureFlags.shared
     @AppStorage("sidebarWidth") private var sidebarWidth = 280.0
     @AppStorage("sidebarHidden") private var sidebarHidden = false
     @UIState private var dragStart: Double?
 
     var body: some View {
+        if app.locked {
+            LockScreen()
+                .background(WindowChrome())
+                .ignoresSafeArea()
+                .tint(Brand.accent)
+                .foregroundStyle(Palette.text)
+        } else {
+            unlocked
+        }
+    }
+
+    private var unlocked: some View {
         HStack(spacing: 0) {
             Rail(sidebarHidden: $sidebarHidden)
             if !sidebarHidden {
@@ -19,7 +32,9 @@ struct ContentView: View {
             Rectangle().fill(Palette.border).frame(width: 1)
             VStack(spacing: 0) {
                 VStack(spacing: 0) {
+                    // Online / Offline sits in the title band, right above the environment picker.
                     Color.clear.frame(height: titleBarHeight)
+                        .overlay(alignment: .trailing) { if flags.on(.networkMode) { NetworkModePill().padding(.trailing, 10).padding(.top, 4) } }
                     HStack(spacing: 0) {
                         TabStrip()
                         EnvironmentPicker()
@@ -33,8 +48,9 @@ struct ContentView: View {
                     .id(app.selectedId)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(Palette.page)
-                    .overlay(alignment: .bottomTrailing) { BugButton() }
+                    .overlay(alignment: .bottomTrailing) { if flags.on(.bugReport) { BugButton() } }
             }
+            .overlay(alignment: .topTrailing) { NetworkModeHint().padding(.top, titleBarHeight + 2).padding(.trailing, 12) }
         }
         .background(WindowChrome())
         .ignoresSafeArea()
@@ -47,7 +63,16 @@ struct ContentView: View {
             if let id = app.saveAsTab { SaveAsSheet(tabId: id) }
         }
         .sheet(isPresented: $app.bugReportOpen) { BugReportSheet() }
-        .onAppear { [weak app] in VariableHover.provider = { name in app?.variableInfo(name) ?? VariableInfo(name: name, value: nil, scope: "") } }
+        .modifier(DocsExportPresenter())
+        .sheet(isPresented: Binding(get: { app.compareTab != nil }, set: { if !$0 { app.compareTab = nil } })) {
+            if let id = app.compareTab { CompareSheet(tabId: id) }
+        }
+        .overlay { if app.searchOpen && flags.on(.search) { SearchPanel() } }
+        .onAppear { [weak app] in
+            VariableHover.provider = { name in app?.variableInfo(name) ?? VariableInfo(name: name, value: nil, scope: "") }
+            VariableHover.onAdd = { name in app?.addUndefinedVariable(name) }
+            SetAsVariableMenu.handler = { tv in app?.setAsVariable(in: tv) }
+        }
     }
 
     /// Drag the sidebar's right edge to resize it.
@@ -87,12 +112,13 @@ struct Rail: View {
     @EnvironmentObject var app: AppModel
     @Binding var sidebarHidden: Bool
     @AppStorage(Appearance.key) private var appearance = Appearance.system.rawValue
+    @ObservedObject private var flags = FeatureFlags.shared
 
     var body: some View {
         VStack(spacing: 4) {
             // Room for the window's traffic lights.
             Color.clear.frame(height: titleBarHeight + 14)
-            ForEach(SidebarSection.allCases) { s in
+            ForEach(SidebarSection.allCases.filter { $0 != .flows || flags.on(.flows) }) { s in
                 item(s)
             }
             Spacer()
@@ -183,18 +209,24 @@ struct WindowChrome: NSViewRepresentable {
 /// What the selected tab shows.
 struct TabBody: View {
     @EnvironmentObject var app: AppModel
+    @ObservedObject private var flags = FeatureFlags.shared
     let id: UUID
 
     var body: some View {
         if let tab = app.tab(id) {
             switch tab.kind {
-            case .request: RequestTabView(tab: binding)
+            case .request:
+                if tab.spec.isGrpc {
+                    if flags.on(.grpc) { GrpcTabView(tab: binding, session: app.grpcSession(id)) } else { FeatureOffView(feature: .grpc) }
+                } else { RequestTabView(tab: binding) }
             case .environment(let e): EnvironmentEditor(environmentId: e)
             case .globals: GlobalsEditor()
             case .collection(let c): CollectionEditor(itemId: c)
             case .folder(let f): CollectionEditor(itemId: f)
-            case .runner(let target): RunnerView(targetId: target)
-            case .flow(let f): FlowView(flowId: f, session: app.flowSession(f))
+            case .runner(let target): if flags.on(.runner) { RunnerView(targetId: target) } else { FeatureOffView(feature: .runner) }
+            case .flow(let f): if flags.on(.flows) { FlowView(flowId: f, session: app.flowSession(f)) } else { FeatureOffView(feature: .flows) }
+            case .example(let e): if flags.on(.examples) { ExampleView(exampleId: e) } else { FeatureOffView(feature: .examples) }
+            case .mock(let c): if flags.on(.mockServer) { MockServerView(collectionId: c) } else { FeatureOffView(feature: .mockServer) }
             }
         } else {
             Color.clear
@@ -213,6 +245,7 @@ struct TabBody: View {
 
 struct RequestTabView: View {
     @EnvironmentObject var app: AppModel
+    @ObservedObject private var flags = FeatureFlags.shared
     @Binding var tab: RequestTab
     @UIState private var importError: String?
 
@@ -231,7 +264,7 @@ struct RequestTabView: View {
                     breadcrumb
                     URLBar(tab: $tab, onImport: importCurl)
                     if let e = importError { Text(e).foregroundStyle(Brand.red).font(.caption) }
-                    SectionBar(tab: $tab)
+                    SectionBar(tab: $tab, docs: true)
                     section
                         .frame(maxHeight: .infinity)
                 }
@@ -251,11 +284,21 @@ struct RequestTabView: View {
                         }
                         .onEnded { _ in dragStart = nil })
 
+                if let ex = app.executions[tab.id], !app.runningTabs.contains(tab.id), NetworkMode.isOfflineBlock(ex.error) {
+                    OfflinePanel(reason: ex.error ?? "") { [weak app] in
+                        NetworkModeController.shared.setOnline(true)
+                        app?.send(tab.id)
+                    }
+                    .frame(maxHeight: .infinity)
+                } else {
                 ResponseView(execution: app.executions[tab.id], running: app.runningTabs.contains(tab.id))
+                    .compare { [weak app] in app?.compareTab = tab.id }
+                    .savesExamples(blocker: app.exampleBlocker(tab.id)) { [weak app] name in app?.saveExample(tabId: tab.id, name: name) }
                     .id(app.executions[tab.id]?.id)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
                     .frame(maxHeight: .infinity)
+                }
             }
         }
     }
@@ -273,7 +316,6 @@ struct RequestTabView: View {
                 Text(tab.name).fontWeight(.semibold)
             } else {
                 Text(tab.name).fontWeight(.semibold)
-                Text("· unsaved").foregroundStyle(.secondary)
             }
             if tab.isDirty {
                 Circle().fill(Brand.accent).frame(width: 6, height: 6).help("Unsaved changes (⌘S)")
@@ -291,8 +333,10 @@ struct RequestTabView: View {
         case .auth: AuthSection(auth: $tab.request.auth)
         case .headers: HeadersSection(spec: $tab.request)
         case .body: BodySection(body_: $tab.request.body, editable: true)
-        case .scripts: ScriptsSection(scripts: $tab.scripts, pane_: $tab.scriptPane)
+        case .scripts:
+            if flags.on(.scripts) { ScriptsSection(scripts: $tab.scripts, pane_: $tab.scriptPane) } else { FeatureOffView(feature: .scripts) }
         case .settings: SettingsSection(settings: $tab.request.settings)
+        case .docs: if flags.on(.docs) { RequestDocsSection(tab: tab) } else { FeatureOffView(feature: .docs) }
         }
     }
 

@@ -11,6 +11,8 @@ enum VariableHover {
     static var provider: ((String) -> VariableInfo)?
     /// How long the mouse rests on a variable before the card shows.
     static var delay: TimeInterval = 0.3
+    /// "Add variable…" on the card of an undefined variable (set by the window).
+    static var onAdd: ((String) -> Void)?
 
     private static var monitor: Any?
     private static var pending: DispatchWorkItem?
@@ -29,7 +31,8 @@ enum VariableHover {
     static func install() {
         guard monitor == nil else { return }
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDown, .rightMouseDown, .keyDown, .scrollWheel]) { e in
-            if e.type == .mouseMoved { moved(e) } else { hide() }
+            if e.type == .mouseMoved { moved(e) }
+            else if !(e.window != nil && e.window === panel && (e.type == .leftMouseDown || e.type == .scrollWheel)) { hide() }   // clicks on the card's button
             return e
         }
         NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: nil, queue: .main) { _ in
@@ -41,6 +44,11 @@ enum VariableHover {
         guard let window = e.window, window !== panel else { return }
         let p = e.locationInWindow
         if let r = shownRect, shownWindow === window, r.insetBy(dx: -2, dy: -2).contains(p) { return }   // still on it
+        // On the way from the variable to its card (to press "Add variable…"): keep it.
+        if let r = shownRect, shownWindow === window, let pf = panel?.frame, panel?.isVisible == true {
+            let card = window.convertFromScreen(pf)
+            if r.union(card).insetBy(dx: -4, dy: -4).contains(p) && (card.insetBy(dx: -4, dy: -6).contains(p) || abs(p.x - r.midX) < max(r.width, card.width)) { return }
+        }
         hide()
         let work = DispatchWorkItem { [weak window] in
             guard let window, window.isVisible else { return }
@@ -118,7 +126,9 @@ enum VariableHover {
 
     static func show(_ hit: Hit, in window: NSWindow) {
         guard let info = provider?(hit.name) else { return }          // read now, not earlier: the value may just have changed
-        let host = NSHostingView(rootView: VariableCard(info: info))
+        let add: (() -> Void)? = info.value == nil && !info.dynamic && onAdd != nil && VariableHint.validName(hit.name) != nil
+            ? { let n = hit.name; hide(); DispatchQueue.main.async { onAdd?(n) } } : nil
+        let host = ClickableHost(rootView: VariableCard(info: info, onAdd: add))
         let size = host.fittingSize
         host.frame = NSRect(origin: .zero, size: size)
         host.layoutSubtreeIfNeeded()
@@ -126,6 +136,7 @@ enum VariableHover {
         let p = panel ?? makePanel()
         panel = p
         p.contentView = host
+        p.ignoresMouseEvents = add == nil       // only a card with "Add variable…" takes clicks
         p.appearance = window.effectiveAppearance
         let inWindow = hit.view.convert(hit.rect, to: nil)
         let onScreen = window.convertToScreen(inWindow)
@@ -154,10 +165,18 @@ enum VariableHover {
 
     /// The card as it is now (for the window check's screenshot).
     static var shownCard: NSView? { panel?.isVisible == true ? panel?.contentView : nil }
+    /// True when the card shown has "Add variable…" (and so takes clicks).
+    static var cardTakesClicks: Bool { panel?.isVisible == true && panel?.ignoresMouseEvents == false }
+}
+
+/// The card's button works on the first click, though the card's panel never becomes key.
+private final class ClickableHost<V: View>: NSHostingView<V> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
 struct VariableCard: View {
     let info: VariableInfo
+    var onAdd: (() -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -197,6 +216,12 @@ struct VariableCard: View {
         } else {
             Text(info.dynamic ? "Unknown dynamic variable" : "Not defined in the environment, collection or globals")
                 .font(.system(size: 11.5)).foregroundStyle(Brand.red)
+            if let onAdd {
+                Button { onAdd() } label: { Label("Add variable…", systemImage: "plus.circle.fill").font(.system(size: 11.5, weight: .medium)) }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Brand.accent)
+                    .padding(.top, 2)
+            }
         }
     }
 }

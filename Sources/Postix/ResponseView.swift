@@ -3,7 +3,7 @@ import PostixCore
 import SwiftUI
 
 enum ResponseTab: String, CaseIterable, Identifiable {
-    case body = "Body", headers = "Headers", cookies = "Cookies", tests = "Test Results", console = "Console"
+    case body = "Body", visualize = "Visualize", headers = "Headers", cookies = "Cookies", tests = "Test Results", console = "Console"
     var id: String { rawValue }
 }
 
@@ -13,6 +13,11 @@ struct ResponseView: View {
     let running: Bool
     /// When set, clicking a value in the Pretty JSON body reports its path and value (flows: "save as variable").
     var onPick: ((String, String) -> Void)?
+    /// When set, the response menu offers "Compare with…" (request tabs).
+    var onCompare: (() -> Void)?
+    /// When set, the response menu offers "Save as Example…" (request tabs). See Examples.swift.
+    var exampleSaver: ExampleSaver?
+    @UIState private var exampleName: String?
     @UIState private var tab: ResponseTab
 
     init(execution: Execution?, running: Bool, initialTab: ResponseTab = .body, onPick: ((String, String) -> Void)? = nil) {
@@ -36,6 +41,17 @@ struct ResponseView: View {
             } else {
                 placeholder(icon: "paperplane", text: "Press Send to get a response")
             }
+        }
+        .alert("Save as Example", isPresented: Binding(get: { exampleName != nil }, set: { if !$0 { exampleName = nil } })) {
+            TextField("Name", text: Binding(get: { exampleName ?? "" }, set: { exampleName = $0 }))
+            Button("Save") {
+                let n = (exampleName ?? "").trimmingCharacters(in: .whitespaces)
+                if !n.isEmpty { exampleSaver?.save(n) }
+                exampleName = nil
+            }
+            Button("Cancel", role: .cancel) { exampleName = nil }
+        } message: {
+            Text("The response is saved under this request. It shows in the sidebar and the mock server answers with it.")
         }
     }
 
@@ -66,8 +82,11 @@ struct ResponseView: View {
     }
 
     /// What the open response tab shows, as text.
+    /// Visualize stays chosen across sends; a run without pm.visualizer.set shows Body meanwhile.
+    private func current(_ ex: Execution) -> ResponseTab { tab == .visualize && (ex.visualization == nil || !Feature.visualizer.isOn) ? .body : tab }
+
     private func copyText(_ ex: Execution) -> String {
-        switch tab {
+        switch current(ex) {
         case .body:
             guard let r = ex.response else { return ex.error ?? "" }
             let shown = BodyCache.get(ex.id, r.body)
@@ -76,12 +95,14 @@ struct ResponseView: View {
         case .cookies: return CopyText.cookies(cookies(ex))
         case .tests: return CopyText.tests(ex.tests)
         case .console: return ex.logs.joined(separator: "\n")
+        case .visualize: return ex.visualization?.html ?? ""
         }
     }
 
     @ViewBuilder
     private func sectionButtons(_ ex: Execution) -> some View {
-            ForEach(ResponseTab.allCases) { t in
+            // Visualize only after a Post-response script called pm.visualizer.set
+            ForEach(ResponseTab.allCases.filter { $0 != .visualize || (ex.visualization != nil && Feature.visualizer.isOn) }) { t in
                 Button { tab = t } label: {
                     HStack(spacing: 4) {
                         Text(t.rawValue)
@@ -92,11 +113,11 @@ struct ResponseView: View {
                                 .background(Capsule().fill(b.color.opacity(0.13)))
                         }
                     }
-                    .font(.system(size: 12, weight: tab == t ? .semibold : .regular))
-                    .foregroundStyle(tab == t ? Color.primary : Color.secondary)
+                    .font(.system(size: 12, weight: current(ex) == t ? .semibold : .regular))
+                    .foregroundStyle(current(ex) == t ? Color.primary : Color.secondary)
                     .padding(.horizontal, 9).padding(.vertical, 6)
                     .overlay(alignment: .bottom) {
-                        if tab == t { Capsule().fill(Brand.accent).frame(height: 2.5).padding(.horizontal, 6) }
+                        if current(ex) == t { Capsule().fill(Brand.accent).frame(height: 2.5).padding(.horizontal, 6) }
                     }
                     .fixedSize()
                     .contentShape(Rectangle())
@@ -131,6 +152,17 @@ struct ResponseView: View {
                 Menu {
                     Button("Save Response to File…") { saveBody(r) }
                     Button("Copy Body") { copy(String(decoding: r.body, as: UTF8.self)) }
+                    if let onCompare {
+                        Divider()
+                        Button("Compare with…") { onCompare() }
+                    }
+                    if let saver = exampleSaver {
+                        Divider()
+                        Button(saver.blocker.map { "Save as Example… (\($0.lowercased()))" } ?? "Save as Example…") {
+                            exampleName = "\(r.status) \(HTTPStatus.reason(r.status))"
+                        }
+                        .disabled(saver.blocker != nil)
+                    }
                 } label: { Image(systemName: "ellipsis") }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
@@ -155,6 +187,7 @@ struct ResponseView: View {
             let total = ex.tests.count + (ex.scriptError == nil ? 0 : 1)
             return total > 0 ? ("\(ex.passed)/\(total)", ex.failed == 0 ? Brand.green : Brand.red) : nil
         case .console: return ex.logs.isEmpty ? nil : ("\(ex.logs.count)", .secondary)
+        case .visualize: return nil
         }
     }
 
@@ -177,6 +210,8 @@ struct ResponseView: View {
         case .cookies: cookiesView(cookies(ex))
         case .tests: testsView(ex)
         case .console: consoleView(ex)
+        case .visualize:
+            if let v = ex.visualization { VisualizerPane(visualization: v) } else { bodyView(ex) }
         }
     }
 
@@ -368,7 +403,11 @@ enum BodyCache {
         if let e = entries[id] { return e }
         let text = String(decoding: body, as: UTF8.self)
         let lang = Syntax.detect(text)
-        let e = Entry(text: text, lang: lang, pretty: lang == .json && body.count <= 20_000_000 ? JSONFormat.pretty(text) : text)
+        let pretty: String
+        if lang == .json && body.count <= 20_000_000 { pretty = JSONFormat.pretty(text) }
+        else if lang == .markup && body.count <= 20_000_000 && XMLFormat.looksLikeXML(text) { pretty = XMLFormat.pretty(text) ?? text }
+        else { pretty = text }
+        let e = Entry(text: text, lang: lang, pretty: pretty)
         entries[id] = e; order.append(id)
         if order.count > 12 { entries[order.removeFirst()] = nil }   // a few open tabs' worth
         return e

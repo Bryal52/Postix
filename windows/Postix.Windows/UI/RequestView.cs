@@ -4,6 +4,7 @@ using Avalonia.Controls.Primitives;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Platform.Storage;
+using Avalonia.Threading;
 using Postix.Core;
 
 namespace Postix.UI;
@@ -45,6 +46,9 @@ public sealed class RequestView : Grid
         var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
         actions.Children.Add(Kit.Button("Save", Icons.Save, null, "Save (Ctrl+S)", () => _ = w.SaveSelected()));
         actions.Children.Add(Kit.CopyButton("Copy as curl", () => Curl.Export(t.Spec)));
+        var codeB = Kit.Button(null, Icons.Code, "ghost", "Generate Code: Java, Python, JavaScript, Go, C#, Swift…", () => _ = CodeWindow.Show(w, s, t));
+        codeB.Name = "generateCode";
+        if (Feature.IsOn(Feature.GenerateCode)) actions.Children.Add(codeB);
         Grid.SetColumn(actions, 2);
         crumb.Children.Add(actions);
         Children.Add(crumb);
@@ -89,7 +93,7 @@ public sealed class RequestView : Grid
         var splitHost = new Grid(); splitHost.Children.Add(line); splitHost.Children.Add(split);
         Grid.SetRow(splitHost, 4);
         Children.Add(splitHost);
-        response = new ResponseView(s, t);
+        response = new ResponseView(s, t) { SaveExample = () => _ = w.SaveAsExample(t), Compare = () => _ = w.OpenCompare(t) };
         Grid.SetRow(response, 5);
         Children.Add(response);
 
@@ -104,7 +108,22 @@ public sealed class RequestView : Grid
         send.Content = t.Running != null ? "Cancel" : "Send";
         send.Classes.Set("danger", t.Running != null);
         ToolTip.SetTip(send, t.Running != null ? "Stop the request" : "Send (Ctrl+Enter)");
+        // Typing in the editors changes the tab too: draw the response again only when what it shows changed
+        var key = ResponseKey();
+        if (rendered && key.Equals(renderedKey)) return;
+        rendered = true; renderedKey = key;
         response.Render();
+    }
+
+    bool rendered;
+    object? renderedKey;
+
+    /// What the response pane shows: the run (also when changed in place), running, the chosen section.
+    object ResponseKey()
+    {
+        var ex = t.Execution;
+        return (ex, ex?.Response, ex?.Visualization, ex?.Error, ex?.ScriptError, ex?.Tests.Count, ex?.Logs.Count,
+                t.Running != null, t.ResponseSection, t.Pretty);
     }
 
     void UrlChanged()
@@ -145,16 +164,20 @@ public sealed class RequestView : Grid
         "Headers" => t.Spec.Headers.Count(h => h.Enabled && h.Key.Length > 0) is var n && n > 0 ? n.ToString() : null,
         "Body" => t.Spec.Body.Mode != BodyMode.none ? "•" : null,
         "Scripts" => !t.Scripts.IsEmpty ? "•" : null,
+        "Docs" => s.SavedNode(t)?.Desc.Length > 0 ? "•" : null,
         _ => null,
     };
 
     void RenderSectionTabs()
     {
-        var names = new[] { "Params", "Authorization", "Headers", "Body", "Scripts", "Settings" };
+        var names = new[] { "Params", "Authorization", "Headers", "Body", "Scripts", "Settings", "Docs" }
+            .Where(n => (n != "Scripts" || Feature.IsOn(Feature.Scripts)) && (n != "Docs" || Feature.IsOn(Feature.Docs))).ToArray();
         sectionTabs.Content = Kit.Sections(names.Select(n => (n, Badge(n))), t.Section, n => { t.Section = n; RenderSectionTabs(); RenderSection(); });
     }
 
     void Changed() { s.Changed(t); RenderSectionTabs(); }
+
+    public void ShowSection(string name) { t.Section = name; RenderSectionTabs(); RenderSection(); }
 
     bool paramsEditing;
 
@@ -166,7 +189,8 @@ public sealed class RequestView : Grid
             "Authorization" => AuthSection(),
             "Headers" => HeadersSection(),
             "Body" => BodySection(),
-            "Scripts" => ScriptsSection(),
+            "Scripts" => Feature.IsOn(Feature.Scripts) ? ScriptsSection() : FeatureUi.Off(Feature.Scripts),
+            "Docs" => Feature.IsOn(Feature.Docs) ? DocsUi.RequestDocsSection(s, t) : FeatureUi.Off(Feature.Docs),
             _ => SettingsSection(),
         };
     }
@@ -192,39 +216,193 @@ public sealed class RequestView : Grid
     {
         var a = t.Spec.Auth;
         var panel = new StackPanel { Spacing = 10, MaxWidth = 640, HorizontalAlignment = HorizontalAlignment.Left };
-        var type = new ComboBox { ItemsSource = new[] { "No Auth", "Bearer Token", "Basic Auth", "API Key" }, SelectedIndex = (int)a.Type, Width = 220 };
+        // Switched-off types are hidden, except the one this request already uses (a note below says why).
+        var types = Enum.GetValues<AuthType>().Where(x => x == a.Type || Feature.ForAuth(x) is not { } f || Feature.IsOn(f)).ToArray();
+        var type = new ComboBox { ItemsSource = types.Select(Auth.Title).ToArray(), SelectedIndex = Array.IndexOf(types, a.Type), Width = 220, Name = "authType" };
         var fields = new StackPanel { Spacing = 8 };
         void Fields()
         {
             fields.Children.Clear();
-            TextBox Field(string label, string value, Action<string> set, bool secret = false)
+            TextBox Field(string label, string value, Action<string> set, bool secret = false, string hint = "")
             {
                 fields.Children.Add(Kit.Text(label, 12, cls: "secondary"));
-                var tb = new TextBox { Text = value, PasswordChar = secret ? '•' : '\0', RevealPassword = false };
+                var tb = new TextBox { Text = value, PasswordChar = secret ? '•' : '\0', RevealPassword = false, Watermark = hint };
                 VariableHover.Attach(tb);
                 tb.TextChanged += (_, _) => { set(tb.Text ?? ""); Changed(); };
                 fields.Children.Add(tb);
                 return tb;
             }
+            ComboBox Pick(string label, string[] items, int index, Action<int> set)
+            {
+                fields.Children.Add(Kit.Text(label, 12, cls: "secondary"));
+                var c = new ComboBox { ItemsSource = items, SelectedIndex = index, Width = 260 };
+                c.SelectionChanged += (_, _) => { set(Math.Max(0, c.SelectedIndex)); Changed(); };
+                fields.Children.Add(c);
+                return c;
+            }
+            void Note(string text) => fields.Children.Add(new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap, FontSize = 12 }.Res(TextBlock.ForegroundProperty, "TextSecondary"));
             switch (a.Type)
             {
-                case AuthType.none: fields.Children.Add(new TextBlock { Text = "This request doesn't use authorization. Choose a type to add a token or a password.", TextWrapping = TextWrapping.Wrap }.Res(TextBlock.ForegroundProperty, "TextSecondary")); break;
+                case AuthType.none: Note("This request doesn't use authorization. Choose a type to add a token or a password."); break;
                 case AuthType.bearer: Field("Token", a.Token, v => a.Token = v); break;
                 case AuthType.basic: Field("Username", a.Username, v => a.Username = v); Field("Password", a.Password, v => a.Password = v, secret: true); break;
                 case AuthType.apikey:
                     Field("Key", a.ApiKey, v => a.ApiKey = v); Field("Value", a.ApiValue, v => a.ApiValue = v);
-                    var where = new ComboBox { ItemsSource = new[] { "Header", "Query Params" }, SelectedIndex = a.ApiInHeader ? 0 : 1, Width = 220 };
-                    where.SelectionChanged += (_, _) => { a.ApiInHeader = where.SelectedIndex == 0; Changed(); };
-                    fields.Children.Add(Kit.Text("Add to", 12, cls: "secondary")); fields.Children.Add(where);
+                    Pick("Add to", new[] { "Header", "Query Params" }, a.ApiInHeader ? 0 : 1, i => a.ApiInHeader = i == 0);
+                    break;
+                case AuthType.digest:
+                    Field("Username", a.Username, v => a.Username = v); Field("Password", a.Password, v => a.Password = v, secret: true);
+                    Note("Postix answers the server's 401 challenge (MD5 or SHA-256, qop=auth) and sends the request again.");
+                    break;
+                case AuthType.awsv4:
+                    Field("Access Key", a.AwsAccessKey, v => a.AwsAccessKey = v); Field("Secret Key", a.AwsSecretKey, v => a.AwsSecretKey = v, secret: true);
+                    Field("AWS Region", a.AwsRegion, v => a.AwsRegion = v, hint: "us-east-1"); Field("Service Name", a.AwsService, v => a.AwsService = v, hint: "execute-api, s3, …");
+                    Field("Session Token", a.AwsSessionToken, v => a.AwsSessionToken = v, secret: true, hint: "optional");
+                    Note("The request is signed with AWS Signature v4 on Send, after {{variables}} are filled in.");
+                    break;
+                case AuthType.oauth2: OAuthFields(fields, a, Field, Pick, Note, Fields); break;
+                case AuthType.jwt: JwtFields(fields, a, Field, Pick, Note, Fields); break;
+                case AuthType.ntlm:
+                    Field("Username", a.Username, v => a.Username = v); Field("Password", a.Password, v => a.Password = v, secret: true);
+                    Field("Domain", a.NtlmDomain, v => a.NtlmDomain = v, hint: "optional, e.g. CORP");
+                    Field("Workstation", a.NtlmWorkstation, v => a.NtlmWorkstation = v, hint: "optional");
+                    Note("Postix answers the server's NTLM challenge (NTLMv2) on one connection, as Windows does.");
                     break;
             }
         }
-        type.SelectionChanged += (_, _) => { a.Type = (AuthType)Math.Max(0, type.SelectedIndex); Fields(); Changed(); };
+        type.SelectionChanged += (_, _) => { a.Type = types[Math.Max(0, type.SelectedIndex)]; Fields(); Changed(); };
         panel.Children.Add(Kit.Text("Type", 12, cls: "secondary"));
         panel.Children.Add(type);
+        if (Feature.AuthRefusal(a.Type) is { } why) panel.Children.Add(new TextBlock { Text = why, FontSize = 11.5, TextWrapping = TextWrapping.Wrap }.Res(TextBlock.ForegroundProperty, "Amber"));
         panel.Children.Add(fields);
         Fields();
         return panel;
+    }
+
+    /// JWT Bearer: algorithm, secret or private key, payload, extra header; signed on Send. "Preview Token" signs now.
+    void JwtFields(StackPanel fields, Auth a, Func<string, string, Action<string>, bool, string, TextBox> field,
+        Func<string, string[], int, Action<int>, ComboBox> pick, Action<string> note, Action refresh)
+    {
+        TextBox Multi(string label, string value, Action<string> set, string hint, double height)
+        {
+            fields.Children.Add(Kit.Text(label, 12, cls: "secondary"));
+            var tb = new TextBox { Text = value, AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, Height = height, Watermark = hint, FontFamily = new Avalonia.Media.FontFamily("Cascadia Mono, Consolas, Menlo, monospace"), FontSize = 12 };
+            VariableHover.Attach(tb);
+            tb.TextChanged += (_, _) => { set(tb.Text ?? ""); Changed(); };
+            fields.Children.Add(tb);
+            return tb;
+        }
+        var algos = JwtAlgorithms.All;
+        pick("Algorithm", algos, Math.Max(0, Array.IndexOf(algos, a.JwtAlgorithm)), i => { a.JwtAlgorithm = algos[i]; refresh(); });
+        if (JwtAlgorithms.UsesSecret(a.JwtAlgorithm))
+        {
+            field("Secret", a.JwtSecret, v => a.JwtSecret = v, true, "the shared secret");
+            var b64 = new CheckBox { Content = "Secret is Base64 encoded", IsChecked = a.JwtSecretBase64 };
+            b64.IsCheckedChanged += (_, _) => { a.JwtSecretBase64 = b64.IsChecked == true; Changed(); };
+            fields.Children.Add(b64);
+        }
+        else Multi("Private key (PEM)", a.JwtPrivateKey, v => a.JwtPrivateKey = v, "-----BEGIN PRIVATE KEY-----", 96);
+        Multi("Payload", a.JwtPayload, v => a.JwtPayload = v, "{ \"sub\": \"…\" }", 96);
+        var iat = new CheckBox { Content = "Add \"iat\" (issued at, now) when the payload has none", IsChecked = a.JwtAddIat };
+        iat.IsCheckedChanged += (_, _) => { a.JwtAddIat = iat.IsChecked == true; Changed(); };
+        fields.Children.Add(iat);
+        Multi("Extra header fields (JSON)", a.JwtHeader, v => a.JwtHeader = v, "{ \"kid\": \"key-1\" }", 52);
+        pick("Add token to", new[] { "Request Header", "Query Param" }, a.JwtInHeader ? 0 : 1, i => { a.JwtInHeader = i == 0; refresh(); });
+        if (a.JwtInHeader) field("Header prefix", a.JwtHeaderPrefix, v => a.JwtHeaderPrefix = v, false, "Bearer");
+        else field("Query param name", a.JwtQueryKey, v => a.JwtQueryKey = v, false, "token");
+        var preview = new SelectableTextBlock { TextWrapping = TextWrapping.Wrap, FontSize = 12, Name = "jwtPreview" };
+        var btn = Kit.Button("Preview Token", null, "ghost", "Sign the token now with the current values");
+        btn.Name = "jwtPreviewButton";
+        btn.Click += (_, _) =>
+        {
+            var store = s.StoreFor(t);
+            try { preview.Text = Jwt.Token(a, x => store.ReplaceIn(x, new Dictionary<string, string>())); preview.Foreground = Kit.Brush("Text"); }
+            catch (Exception e) { preview.Text = e.Message; preview.Foreground = Kit.Brush("Red"); }
+        };
+        fields.Children.Add(btn);
+        fields.Children.Add(preview);
+        note("The token is signed on Send, after {{variables}} are filled in.");
+    }
+
+    CancellationTokenSource? oauthRunning;
+
+    void OAuthFields(StackPanel fields, Auth a, Func<string, string, Action<string>, bool, string, TextBox> field,
+        Func<string, string[], int, Action<int>, ComboBox> pick, Action<string> note, Action refresh)
+    {
+        // Current token, Get New Access Token, Clear
+        var status = new TextBlock { FontSize = 12, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap };
+        var get = Kit.Button("Get New Access Token", null, "primary", "Get a token from the server now");
+        get.Name = "oauthGet";
+        var clear = Kit.Button("Clear", null, "ghost", "Forget the saved token");
+        void Status()
+        {
+            var tok = s.OAuthToken(t);
+            if (oauthRunning != null) { status.Text = a.OAuthGrant == OAuthGrant.authorizationCode ? "Waiting for the browser…" : "Getting a token…"; status.Foreground = Kit.Brush("TextSecondary"); }
+            else if (tok == null) { status.Text = "No token yet"; status.Foreground = Kit.Brush("TextSecondary"); }
+            else if (tok.IsExpired(0)) { status.Text = tok.RefreshToken != null && a.OAuthAutoRefresh ? "Expired: renewed on Send" : "Expired"; status.Foreground = Kit.Brush("Amber"); }
+            else
+            {
+                var left = tok.ExpiresAt is { } e ? (e - DateTime.UtcNow).TotalMinutes : (double?)null;
+                status.Text = "Token ready" + (left is { } m ? (m >= 120 ? $" · expires in {m / 60:0} h" : $" · expires in {Math.Max(1, m):0} min") : "") + (tok.RefreshToken != null ? " · can renew" : "");
+                status.Foreground = Kit.Brush("Green");
+            }
+            get.Content = oauthRunning != null ? "Cancel" : "Get New Access Token";
+            clear.IsEnabled = tok != null && oauthRunning == null;
+        }
+        get.Click += async (_, _) =>
+        {
+            if (oauthRunning != null) { oauthRunning.Cancel(); return; }
+            using var cts = new CancellationTokenSource();
+            oauthRunning = cts; Status();
+            try
+            {
+                await s.GetNewAccessToken(t, () => Dialogs.Ask(w, "OAuth 2.0", "Signed in? Paste the URL the browser was sent to (or just the code).", "", "Use"), cts.Token);
+                w.ShowToast("OAuth 2.0: new access token received");
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception e) { w.ShowToast(e.Message); }
+            finally { oauthRunning = null; Status(); }
+        };
+        clear.Click += (_, _) => { s.ClearOAuthToken(t); Status(); };
+        var row = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto"), ColumnSpacing = 8 };
+        row.Children.Add(status);
+        Grid.SetColumn(clear, 1); row.Children.Add(clear);
+        Grid.SetColumn(get, 2); row.Children.Add(get);
+        var box = new Border { CornerRadius = new CornerRadius(8), BorderThickness = new Thickness(1), Padding = new Thickness(12, 8), Child = row };
+        box.Res(Border.BackgroundProperty, "Surface").Res(Border.BorderBrushProperty, "Border");
+        fields.Children.Add(box);
+        Status();
+
+        pick("Grant Type", Enum.GetValues<OAuthGrant>().Select(Auth.Title).ToArray(), (int)a.OAuthGrant, i => { a.OAuthGrant = (OAuthGrant)i; Dispatcher.UIThread.Post(refresh); });
+        var code = a.OAuthGrant == OAuthGrant.authorizationCode;
+        if (code)
+        {
+            field("Auth URL", a.OAuthAuthUrl, v => a.OAuthAuthUrl = v, false, "https://example.com/oauth/authorize");
+            field("Callback URL", a.OAuthCallbackUrl, v => a.OAuthCallbackUrl = v, false, OAuth2.DefaultCallback);
+        }
+        field("Access Token URL", a.OAuthTokenUrl, v => a.OAuthTokenUrl = v, false, "https://example.com/oauth/token");
+        field("Client ID", a.OAuthClientId, v => a.OAuthClientId = v, false, "");
+        field("Client Secret", a.OAuthClientSecret, v => a.OAuthClientSecret = v, true, code && a.OAuthPkce ? "optional with PKCE" : "");
+        field("Scope", a.OAuthScope, v => a.OAuthScope = v, false, "e.g. read write");
+        if (a.OAuthGrant == OAuthGrant.password)
+        {
+            field("Username", a.Username, v => a.Username = v, false, "");
+            field("Password", a.Password, v => a.Password = v, true, "");
+        }
+        pick("Client Authentication", new[] { "Send as Basic Auth header", "Send client credentials in body" }, a.OAuthClientAuthHeader ? 0 : 1, i => a.OAuthClientAuthHeader = i == 0);
+        field("Header Prefix", a.OAuthHeaderPrefix, v => a.OAuthHeaderPrefix = v, false, "Bearer");
+        CheckBox Check(string text, bool on, Action<bool> set)
+        {
+            var c = new CheckBox { Content = text, IsChecked = on };
+            c.IsCheckedChanged += (_, _) => { set(c.IsChecked == true); Changed(); Status(); };
+            fields.Children.Add(c);
+            return c;
+        }
+        if (code) Check("Use PKCE (S256)", a.OAuthPkce, v => a.OAuthPkce = v);
+        Check("Get or renew the token by itself on Send", a.OAuthAutoRefresh, v => a.OAuthAutoRefresh = v);
+        note(code
+            ? "The browser opens to sign in; Postix catches the redirect on the Callback URL (a 127.0.0.1 address). The token is stored encrypted, apart from the collection."
+            : "The token is stored encrypted, apart from the collection, and sent as \"Authorization: <prefix> <token>\".");
     }
 
     Control HeadersSection()
@@ -305,9 +483,11 @@ public sealed class RequestView : Grid
                 var lang = new ComboBox { ItemsSource = new[] { "JSON", "Text", "JavaScript", "HTML", "XML" }, SelectedIndex = (int)b.Language, MinHeight = 28, FontSize = 12 };
                 lang.SelectionChanged += (_, _) => { b.Language = (RawLanguage)Math.Max(0, lang.SelectedIndex); Changed(); };
                 TextBox? editor = null;
-                var beautify = Kit.Button("Beautify", null, "ghost", "Format the JSON", () =>
+                var beautify = Kit.Button("Beautify", null, "ghost", "Format the JSON or XML", () =>
                 {
-                    if (b.Language == RawLanguage.json && editor != null) editor.Text = JsonFormat.Pretty(editor.Text ?? "");
+                    if (editor == null) return;
+                    if (b.Language == RawLanguage.json) editor.Text = JsonFormat.Pretty(editor.Text ?? "");
+                    else if (b.Language == RawLanguage.xml && XmlFormat.Pretty(editor.Text ?? "") is { } x) editor.Text = x;
                 });
                 top.Children.Add(lang); top.Children.Add(beautify);
                 g.Children.Add(top);

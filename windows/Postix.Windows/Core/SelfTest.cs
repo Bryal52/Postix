@@ -4,7 +4,7 @@ using System.Text;
 namespace Postix.Core;
 
 /// `Postix --selftest`: the core against a local test server (curl, variables, scripts, security, storage).
-public static class SelfTest
+public static partial class SelfTest
 {
     static int failures;
     static void Check(bool ok, string what)
@@ -31,6 +31,8 @@ public static class SelfTest
         StorageTests();
         PostmanTests();
         BugReportTests();
+        VariableNameTests();
+        await FeatureTests(b);
 
         server.Stop();
         Console.WriteLine(failures == 0 ? "selftest: OK" : $"selftest: {failures} failed");
@@ -58,12 +60,24 @@ public static class SelfTest
                             var headers = string.Join(",", req.Headers.AllKeys.Select(k => System.Text.Json.JsonSerializer.Serialize(k!.ToLowerInvariant()) + ":" + System.Text.Json.JsonSerializer.Serialize(req.Headers[k])));
                             var o = Out($"{{\"method\":\"{req.HttpMethod}\",\"query\":{System.Text.Json.JsonSerializer.Serialize(req.Url.Query)},\"body\":{System.Text.Json.JsonSerializer.Serialize(body)},\"headers\":{{{headers}}}}}");
                             await res.OutputStream.WriteAsync(o); break;
+                        case "/setcookie": res.Headers.Add("Set-Cookie", "sid=s1; Path=/"); await res.OutputStream.WriteAsync(Out("ok")); break;
                         case "/redirect-same": res.StatusCode = 302; res.RedirectLocation = $"http://127.0.0.1:{port}/echo"; break;
                         case "/redirect-other": res.StatusCode = 302; res.RedirectLocation = $"http://localhost:{port}/echo"; break;
                         case "/big":
                             res.SendChunked = true;
                             var chunk = new byte[1 << 20];
                             for (int i = 0; i < 40; i++) await res.OutputStream.WriteAsync(chunk);
+                            break;
+                        case "/token":
+                            Interlocked.Increment(ref TokenCalls);
+                            LastTokenBody = body; LastTokenAuth = req.Headers["Authorization"] ?? "";
+                            res.ContentType = "application/json";
+                            await res.OutputStream.WriteAsync(Out(body.Contains("refresh_token=R1") ? "{\"access_token\":\"T2\",\"expires_in\":3600}"
+                                : $"{{\"access_token\":\"T{TokenCalls}\",\"expires_in\":3600,\"refresh_token\":\"R1\",\"token_type\":\"Bearer\"}}")); break;
+                        case "/digest":
+                            var h = req.Headers["Authorization"];
+                            if (h != null && h.StartsWith("Digest ")) res.StatusCode = h.Contains("username=\"Mufasa\"") && h.Contains("uri=\"/digest?x=1\"") ? 200 : 403;
+                            else { res.StatusCode = 401; res.AddHeader("WWW-Authenticate", "Digest realm=\"r\", qop=\"auth\", nonce=\"N1\", algorithm=MD5"); }
                             break;
                         case "/slow": await Task.Delay(1500); await res.OutputStream.WriteAsync(Out("slow")); break;
                         default: res.StatusCode = 404; await res.OutputStream.WriteAsync(Out("nope")); break;
@@ -218,7 +232,8 @@ public static class SelfTest
         ws.ActiveEnvironmentId = env.Id;
         new WorkspaceStore(dir, box).Save(ws);
         var text = string.Concat(Directory.GetFiles(dir, "*.json", SearchOption.AllDirectories).Select(File.ReadAllText));
-        Check(!text.Contains("S3CRET") && text.Contains("x.io"), "storage: secret values not in the JSON files");
+        Check(!text.Contains("S3CRET") && !text.Contains("x.io") && !text.Contains("Dev"), "storage: every file encrypted, nothing readable");
+        Check(Directory.GetFiles(dir, "*.json", SearchOption.AllDirectories).All(f => Sealed.IsSealed(File.ReadAllBytes(f))), "storage: every data file sealed");
         var (back, problems) = new WorkspaceStore(dir, box).Load();
         Check(problems.Count == 0 && back.Environments[0].Values[0].Value == "S3CRET-ENV" && back.Globals[0].Value == "S3CRET-GLOBAL" && back.ActiveEnvironmentId == env.Id, "storage: secrets read back");
 
@@ -228,11 +243,49 @@ public static class SelfTest
         File.WriteAllText(Path.Combine(plainDir, "environments", env.Id + ".json"), Json.Write(env));
         var loaded = new WorkspaceStore(plainDir, box).Load().Item1;
         Check(loaded.Environments[0].Values[0].Value == "S3CRET-ENV" && !File.ReadAllText(Path.Combine(plainDir, "environments", env.Id + ".json")).Contains("S3CRET"), "storage: plain secrets moved out of the file");
+        Check(Sealed.IsSealed(File.ReadAllBytes(Path.Combine(plainDir, "environments", env.Id + ".json"))) && !File.ReadAllText(Path.Combine(plainDir, "environments", env.Id + ".json")).Contains("x.io"), "storage: older plain files encrypted on load");
         var other = new AesFileBox(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
-        var before = File.ReadAllBytes(Path.Combine(dir, "secrets.bin"));
-        var (w2, p2) = new WorkspaceStore(dir, other).Load();
+        Dictionary<string, byte[]> Snap() => Directory.GetFiles(dir, "*", SearchOption.AllDirectories).ToDictionary(f => f, File.ReadAllBytes);
+        var before = Snap();
+        var otherStore = new WorkspaceStore(dir, other);
+        var (w2, p2) = otherStore.Load();
+        otherStore.Save(w2);
         new WorkspaceStore(dir, other).Save(w2);
-        Check(p2.Any(p => p.Contains("decrypted")) && File.ReadAllBytes(Path.Combine(dir, "secrets.bin")).SequenceEqual(before), "storage: unreadable secrets.bin kept as it is");
+        var after = Snap();
+        Check(p2.Any(p => p.Contains("another Windows user")) && before.Count == after.Count && before.All(p => after[p.Key].SequenceEqual(p.Value)),
+              "storage: files another user can't open are never overwritten: " + string.Join(" | ", p2.Take(2)));
+        Check(new WorkspaceStore(dir, box).Load().Item1.Environments.Count == 1, "storage: data still there for the right user");
+
+        // Password files: the same format as the Mac version
+        var plainJson = Encoding.UTF8.GetBytes("{\"info\":{\"name\":\"Shared\"},\"item\":[]}");
+        var lockedText = PasswordFile.Lock(plainJson, "long enough pw", 20_000);
+        Check(PasswordFile.IsLocked(lockedText) && PasswordFile.IsLocked(Encoding.UTF8.GetBytes(lockedText)) && !lockedText.Contains("Shared"), "password file: locked, nothing readable");
+        Check(PasswordFile.Unlock(lockedText, "long enough pw").SequenceEqual(plainJson), "password file: opens with the password");
+        try { PasswordFile.Unlock(lockedText, "long enough pX"); Check(false, "password file: wrong password refused"); }
+        catch (PasswordFile.Failure f) { Check(f.Message == PasswordFile.WrongPassword, "password file: wrong password message"); }
+        try { PasswordFile.Lock(plainJson, "short"); Check(false, "password file: short password refused"); }
+        catch (PasswordFile.Failure f) { Check(f.Message == PasswordFile.ShortPassword, "password file: short password message"); }
+        Check(!PasswordFile.IsLocked(plainJson), "password file: plain JSON isn't locked");
+        const string macFile = """
+            POSTIX-ENCRYPTED-1
+            5RJ1BxUSCDfzAIXwEcQiKwAATiB70aqlfmcKa5f/mVuLwFu9PDa7+up1/tchRvoAZAZ2mMak14Po
+            LL7ueHOEnPomy+3fCzLdjg==
+            """;
+        try { Check(Encoding.UTF8.GetString(PasswordFile.Unlock(macFile, "correct horse 1")) == "Postix ✓ cross-platform", "password file: a file made on the Mac opens"); }
+        catch (Exception e) { Check(false, "password file: a file made on the Mac opens: " + e.Message); }
+        Check(PasswordFile.LockedFileName("Bank.postman_collection.json") == "Bank.postman_collection.postix", "password file: file name");
+
+        // "Encrypt data files" switched off: encrypted files are still read, and rewritten as plain JSON
+        {
+            var off = new WorkspaceStore(dir, box) { Seal = false };
+            var (wOff, pOff) = off.Load();
+            var files = Directory.GetFiles(dir, "*.json", SearchOption.AllDirectories).Where(f => !f.Contains("Trash")).ToList();
+            Check(pOff.Count == 0 && wOff.Environments.Count == 1 && files.All(f => !Sealed.IsSealed(File.ReadAllBytes(f))) && files.Any(f => File.ReadAllText(f).Contains("x.io")),
+                  "storage: encryption off rewrites the files plain");
+            Check(!files.Any(f => File.ReadAllText(f).Contains("S3CRET")), "storage: secrets stay in secrets.bin with encryption off");
+            new WorkspaceStore(dir, box).Load();
+            Check(Directory.GetFiles(dir, "*.json", SearchOption.AllDirectories).All(f => Sealed.IsSealed(File.ReadAllBytes(f))), "storage: encryption on again seals them again");
+        }
 
         // Deleted environment goes to Trash
         back.Environments.Clear();
@@ -271,6 +324,17 @@ public static class SelfTest
         var e2 = Postman.Import(Postman.ExportEnvironment(env)).Environment!;
         Check(e2.Values.Select(v => v.Type).SequenceEqual(env.Values.Select(v => v.Type)), "postman: environment round trip keeps types");
         Check(Postman.Import("curl https://x.io").Request?.Url == "https://x.io", "import: curl text");
+    }
+
+    static void VariableNameTests()
+    {
+        Check(VariableHint.SuggestName("{\n  \"cardId\": \"") == "cardId", "suggest: JSON string value");
+        Check(VariableHint.SuggestName("{\"amount\": ") == "amount", "suggest: JSON number value");
+        Check(VariableHint.SuggestName("https://x.io/pay?id=1&amount=") == "amount", "suggest: query parameter");
+        Check(VariableHint.SuggestName("X-Request-Id: ") == "X-Request-Id", "suggest: header line");
+        Check(VariableHint.SuggestName("https://x.io/") == "", "suggest: nothing to go by");
+        Check(VariableHint.ValidName("  token ") == "token" && VariableHint.ValidName("{{x}}") == null && VariableHint.ValidName(" ") == null && VariableHint.ValidName("$guid") == null,
+              "variable names: trimmed; braces, empty and $ refused");
     }
 
     static void BugReportTests()

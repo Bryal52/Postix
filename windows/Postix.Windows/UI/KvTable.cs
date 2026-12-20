@@ -1,5 +1,7 @@
 using Avalonia;
+using Avalonia.Collections;
 using Avalonia.Controls;
+using Avalonia.Controls.Templates;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Platform.Storage;
@@ -15,6 +17,12 @@ public sealed class KvTable : Border
     readonly bool files;
     readonly StackPanel list = new();
     public const double KeyWidth = 240;
+    /// Tables longer than this create only the rows on screen.
+    public const int VirtualizeAbove = 60;
+    /// One row of the table: null until the "Add new" row gets typed into.
+    sealed class Slot { public KV? Kv; }
+    /// Big tables: the rows as items of a virtualized list (null for small tables, whose rows live in `list`).
+    readonly AvaloniaList<Slot>? items;
 
     public KvTable(List<KV> rows, Action changed, bool files = false, string keyHint = "Key", string valueHint = "Value")
     {
@@ -28,8 +36,21 @@ public sealed class KvTable : Border
         header.Children.Add(Cell(Kit.Text(keyHint, 11.5, FontWeight.SemiBold, "secondary"), 1));
         header.Children.Add(Cell(Kit.Text(valueHint, 11.5, FontWeight.SemiBold, "secondary"), 2));
         list.Children.Add(header);
-        foreach (var kv in rows) list.Children.Add(Row(kv));
-        list.Children.Add(Row(null));
+        if (rows.Count > VirtualizeAbove)
+        {
+            items = new AvaloniaList<Slot>(rows.Select(r => new Slot { Kv = r })) { new Slot() };
+            list.Children.Add(new ItemsControl
+            {
+                ItemsSource = items,
+                ItemsPanel = new FuncTemplate<Panel?>(() => new VirtualizingStackPanel()),
+                ItemTemplate = new FuncDataTemplate<Slot>((slot, _) => Row(slot), supportsRecycling: false),
+            });
+        }
+        else
+        {
+            foreach (var kv in rows) list.Children.Add(Row(new Slot { Kv = kv }));
+            list.Children.Add(Row(new Slot()));
+        }
         Child = list;
     }
 
@@ -41,8 +62,16 @@ public sealed class KvTable : Border
 
     static Control Cell(Control c, int col) { Grid.SetColumn(c, col); c.Margin = new Thickness(8, 0); return c; }
 
-    Control Row(KV? kv)
+    /// The empty "Add new" row at the end.
+    void AddEmptyRow()
     {
+        if (items != null) items.Add(new Slot());
+        else list.Children.Add(Row(new Slot()));
+    }
+
+    Control Row(Slot slot)
+    {
+        var kv = slot.Kv;
         var border = new Border { BorderThickness = new Thickness(0, 1, 0, 0) }.Res(Border.BorderBrushProperty, "Border");
         var g = RowGrid();
         var check = new CheckBox { IsChecked = kv?.Enabled ?? true, IsVisible = kv != null, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(6, 0, 0, 0) };
@@ -78,14 +107,22 @@ public sealed class KvTable : Border
             if (row != null) return;
             row = new KV();
             rows.Add(row);
+            slot.Kv = row;
             check.IsVisible = true; del.IsVisible = true; key.Watermark = "";
             if (kind != null) kind.IsVisible = true;
-            list.Children.Add(Row(null));
+            AddEmptyRow();
         }
-        key.TextChanged += (_, _) => { if (row == null && string.IsNullOrEmpty(key.Text)) return; Ensure(); row!.Key = key.Text ?? ""; changed(); };
-        value.TextChanged += (_, _) => { if (row == null && string.IsNullOrEmpty(value.Text)) return; Ensure(); row!.Value = value.Text ?? ""; changed(); };
-        check.IsCheckedChanged += (_, _) => { if (row == null) return; row.Enabled = check.IsChecked == true; changed(); };
-        del.Click += (_, _) => { if (row == null) return; rows.Remove(row); list.Children.Remove(border); changed(); };
+        // TextBoxes also report their text when they are first shown: only real edits count (each change rebuilds the URL and more)
+        key.TextChanged += (_, _) => { if (row == null ? string.IsNullOrEmpty(key.Text) : row.Key == (key.Text ?? "")) return; Ensure(); row!.Key = key.Text ?? ""; changed(); };
+        value.TextChanged += (_, _) => { if (row == null ? string.IsNullOrEmpty(value.Text) : row.Value == (value.Text ?? "")) return; Ensure(); row!.Value = value.Text ?? ""; changed(); };
+        check.IsCheckedChanged += (_, _) => { if (row == null || row.Enabled == (check.IsChecked == true)) return; row.Enabled = check.IsChecked == true; changed(); };
+        del.Click += (_, _) =>
+        {
+            if (row == null) return;
+            rows.Remove(row);
+            if (items != null) items.Remove(slot); else list.Children.Remove(border);
+            changed();
+        };
         if (kind != null)
             kind.SelectionChanged += (_, _) =>
             {
@@ -121,8 +158,12 @@ public static class Dialogs
         return w;
     }
 
+    /// Replaces the text prompt in the UI check (title, initial text → answer).
+    public static Func<string, string, string?>? AskAnswer;
+
     public static async Task<string?> Ask(Window owner, string title, string label, string initial = "", string ok = "OK")
     {
+        if (AskAnswer != null) return AskAnswer(title, initial);
         var box = new TextBox { Text = initial };
         string? result = null;
         Window? w = null;
@@ -202,12 +243,81 @@ public static class Dialogs
         return result;
     }
 
+    /// "Add variable" / "Set as variable": name, value and where to save it. Replaced in the UI check.
+    public static Func<Window, string, string, string, List<AppState.VariableTarget>, Task<(string name, string value, AppState.VariableTarget target)?>> AskVariable = AskVariableDialog;
+
+    static async Task<(string, string, AppState.VariableTarget)?> AskVariableDialog(Window owner, string title, string name, string value, List<AppState.VariableTarget> targets)
+    {
+        var nameBox = new TextBox { Text = name, Watermark = "token" };
+        var valueBox = new TextBox { Text = value, Watermark = "Value" };
+        var where = new ComboBox { ItemsSource = targets.Select(t => t.Title).ToList(), SelectedIndex = 0, HorizontalAlignment = HorizontalAlignment.Stretch };
+        var error = new TextBlock { FontSize = 12, IsVisible = false, Text = "Enter a name without { }, for example token or cardId" }.Res(TextBlock.ForegroundProperty, "Red");
+        (string, string, AppState.VariableTarget)? result = null;
+        Window? w = null;
+        var okB = Kit.Button("Save", cls: "primary", click: () =>
+        {
+            if (VariableHint.ValidName(nameBox.Text) is not { } n) { error.IsVisible = true; return; }
+            result = (n, valueBox.Text ?? "", targets[Math.Max(0, where.SelectedIndex)]);
+            w!.Close();
+        });
+        okB.IsDefault = true;
+        var cancel = Kit.Button("Cancel", click: () => w!.Close());
+        cancel.IsCancel = true;
+        var panel = new StackPanel { Spacing = 8 };
+        panel.Children.Add(Kit.Text(title, 14, FontWeight.SemiBold));
+        panel.Children.Add(new TextBlock { Text = "The variable is saved where you choose, and the request uses {{name}}.", FontSize = 12, TextWrapping = TextWrapping.Wrap }.Res(TextBlock.ForegroundProperty, "TextSecondary"));
+        panel.Children.Add(Kit.Text("Name", 12, cls: "secondary")); panel.Children.Add(nameBox);
+        panel.Children.Add(Kit.Text("Value", 12, cls: "secondary")); panel.Children.Add(valueBox);
+        panel.Children.Add(Kit.Text("Save to", 12, cls: "secondary")); panel.Children.Add(where);
+        panel.Children.Add(error);
+        panel.Children.Add(new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 6, 0, 0), Children = { cancel, okB } });
+        w = Frame(title, panel, 420);
+        w.Opened += (_, _) => { if (name.Length == 0) nameBox.Focus(); else valueBox.Focus(); };
+        await w.ShowDialog(owner);
+        return result;
+    }
+
+    /// Asks for a password (twice when `confirm`). Replaced in the UI check.
+    public static Func<Window, string, string, bool, Task<string?>> AskPassword = AskPasswordDialog;
+
+    static async Task<string?> AskPasswordDialog(Window owner, string title, string message, bool confirm)
+    {
+        var first = new TextBox { PasswordChar = '•', Watermark = "Password" };
+        var second = new TextBox { PasswordChar = '•', Watermark = "Repeat the password", IsVisible = confirm };
+        var note = new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap }.Res(TextBlock.ForegroundProperty, "TextSecondary");
+        var error = new TextBlock { FontSize = 12, IsVisible = false }.Res(TextBlock.ForegroundProperty, "Red");
+        string? result = null;
+        Window? w = null;
+        var okB = Kit.Button(confirm ? "Export" : "Open", cls: "primary", click: () =>
+        {
+            var pw = first.Text ?? "";
+            string? problem = pw.Length < PasswordFile.MinimumPasswordLength && confirm ? PasswordFile.ShortPassword
+                : confirm && pw != second.Text ? "The two passwords are different" : null;
+            if (problem != null) { error.Text = problem; error.IsVisible = true; return; }
+            result = pw; w!.Close();
+        });
+        okB.IsDefault = true;
+        var cancel = Kit.Button("Cancel", click: () => w!.Close());
+        cancel.IsCancel = true;
+        var panel = new StackPanel { Spacing = 10 };
+        panel.Children.Add(Kit.Text(title, 14, FontWeight.SemiBold));
+        panel.Children.Add(note);
+        panel.Children.Add(first);
+        panel.Children.Add(second);
+        panel.Children.Add(error);
+        panel.Children.Add(new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, HorizontalAlignment = HorizontalAlignment.Right, Children = { cancel, okB } });
+        w = Frame(title, panel, 420);
+        w.Opened += (_, _) => first.Focus();
+        await w.ShowDialog(owner);
+        return result;
+    }
+
     public static async Task<string?> OpenText(Window owner, string title)
     {
         var picked = await owner.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
         {
             Title = title, AllowMultiple = false,
-            FileTypeFilter = new[] { new FilePickerFileType("Postman files") { Patterns = new[] { "*.json", "*.txt", "*.sh" } }, FilePickerFileTypes.All },
+            FileTypeFilter = new[] { new FilePickerFileType("API files") { Patterns = new[] { "*.json", "*.yaml", "*.yml", "*.har", "*.postix", "*.txt", "*.sh" } }, FilePickerFileTypes.All },
         });
         if (picked.FirstOrDefault() is not { } f) return null;
         await using var s = await f.OpenReadAsync();
@@ -217,7 +327,8 @@ public static class Dialogs
 
     public static async Task<bool> SaveText(Window owner, string title, string suggested, string text)
     {
-        var f = await owner.StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions { Title = title, SuggestedFileName = suggested, DefaultExtension = "json" });
+        var ext = Path.GetExtension(suggested).TrimStart('.');
+        var f = await owner.StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions { Title = title, SuggestedFileName = suggested, DefaultExtension = ext.Length > 0 ? ext : "json" });
         if (f == null) return false;
         await using var s = await f.OpenWriteAsync();
         s.SetLength(0);

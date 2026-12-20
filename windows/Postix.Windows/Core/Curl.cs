@@ -313,6 +313,16 @@ public static class Curl
             case AuthType.bearer: lines.Add("-H " + Quote("Authorization: Bearer " + spec.Auth.Token)); break;
             case AuthType.basic: lines.Add("-u " + Quote(spec.Auth.Username + ":" + spec.Auth.Password)); break;
             case AuthType.apikey when spec.Auth.ApiInHeader && spec.Auth.ApiKey.Length > 0: lines.Add("-H " + Quote($"{spec.Auth.ApiKey}: {spec.Auth.ApiValue}")); break;
+            case AuthType.digest: lines.Add("--digest -u " + Quote(spec.Auth.Username + ":" + spec.Auth.Password)); break;
+            case AuthType.ntlm:
+                lines.Add("--ntlm -u " + Quote((spec.Auth.NtlmDomain.Length > 0 ? spec.Auth.NtlmDomain + "\\" : "") + spec.Auth.Username + ":" + spec.Auth.Password)); break;
+            case AuthType.jwt when spec.Auth.JwtInHeader: lines.Add("-H " + Quote(("Authorization: " + spec.Auth.JwtHeaderPrefix.Trim() + " <JWT signed on send>").Replace(":  <", ": <"))); break;
+            case AuthType.awsv4:
+                lines.Add("--aws-sigv4 " + Quote($"aws:amz:{spec.Auth.AwsRegion}:{spec.Auth.AwsService}"));
+                lines.Add("-u " + Quote(spec.Auth.AwsAccessKey + ":" + spec.Auth.AwsSecretKey));
+                if (spec.Auth.AwsSessionToken.Length > 0) lines.Add("-H " + Quote("X-Amz-Security-Token: " + spec.Auth.AwsSessionToken));
+                break;
+            case AuthType.oauth2: lines.Add("-H " + Quote($"Authorization: {spec.Auth.OAuthHeaderPrefix} <OAuth 2.0 token>")); break;
         }
         bool HasHeader(string n) => spec.Headers.Any(h => h.Enabled && h.Key.Equals(n, StringComparison.OrdinalIgnoreCase));
         var b = spec.Body;

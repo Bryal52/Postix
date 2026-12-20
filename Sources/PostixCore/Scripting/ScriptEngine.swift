@@ -57,6 +57,10 @@ public struct ScriptOutcome: Sendable {
     public var error: String?
     public var tests: [TestResult] = []
     public var logs: [String] = []
+    /// Set by pm.visualizer.set in this script.
+    public var visualization: Visualization?
+    /// pm.visualizer.clear() was the last visualizer call.
+    public var visualizationCleared = false
 }
 
 /// Runs the Pre-request and Post-response scripts of one run, one at a time on its own queue
@@ -98,8 +102,12 @@ public final class ScriptEngine: @unchecked Sendable {
     private let insecure: Bool
 
     /// - transport: used by pm.sendRequest.
+    /// For pm.cookies and pm.cookies.jar(); nil = only the response's own Set-Cookie headers.
+    private let cookieJar: CookieJar?
+
     public init(pre: String, post: String, store: VariableStore, iterationCount: Int? = nil, insecure: Bool = false,
-                transport: HTTPTransport = URLSessionTransport()) {
+                transport: HTTPTransport = URLSessionTransport(), cookieJar: CookieJar? = nil) {
+        self.cookieJar = cookieJar
         self.store = store
         self.iterationCount = iterationCount
         self.hasPre = !pre.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -114,8 +122,11 @@ public final class ScriptEngine: @unchecked Sendable {
         public var requestName: String?
         public var environmentName: String?
         public var location: [String]
-        public init(requestName: String? = nil, environmentName: String? = nil, location: [String] = []) {
+        /// The Runner's current data-file row (pm.iterationData, {{column}}); nil outside a data run.
+        public var iterationData: RunDataRow?
+        public init(requestName: String? = nil, environmentName: String? = nil, location: [String] = [], iterationData: RunDataRow? = nil) {
             self.requestName = requestName; self.environmentName = environmentName; self.location = location
+            self.iterationData = iterationData
         }
     }
 
@@ -138,6 +149,8 @@ public final class ScriptEngine: @unchecked Sendable {
         var requestName: String?
         var environmentName: String?
         var location: [String]
+        /// JSON object text of the data row.
+        var iterationData: String?
     }
 
     private struct Output: Decodable {
@@ -146,6 +159,8 @@ public final class ScriptEngine: @unchecked Sendable {
         var skip: Bool
         var error: String?
         var tests: [TestResult]
+        var visualizer: Visualization?
+        var visualizerCleared: Bool?
     }
 
     private func execute(_ kind: Kind, _ request: ScriptRequest, _ response: ScriptResponse?,
@@ -154,7 +169,8 @@ public final class ScriptEngine: @unchecked Sendable {
         exception = nil
         let input = Input(iteration: iteration, iterationCount: iterationCount, requestId: UUID().uuidString.lowercased(),
                           request: request, response: response, locals: locals,
-                          requestName: context.requestName, environmentName: context.environmentName, location: context.location)
+                          requestName: context.requestName, environmentName: context.environmentName, location: context.location,
+                          iterationData: context.iterationData?.json)
         guard let json = try? JSONEncoder().encode(input) else { return ScriptOutcome(error: "internal: input") }
         watch.reset(Self.timeLimit)
         ctx.objectForKeyedSubscript("__begin").call(withArguments: [kind.rawValue, String(decoding: json, as: UTF8.self)])
@@ -171,6 +187,8 @@ public final class ScriptEngine: @unchecked Sendable {
             outcome.skip = out.skip
             outcome.tests = out.tests
             outcome.error = out.error
+            outcome.visualization = out.visualizer
+            outcome.visualizationCleared = out.visualizerCleared ?? false
         }
         if watch.fired {
             outcome.error = "The \(kind == .pre ? "Pre-request" : "Post-response") script ran longer than \(Self.timeLimit.components.seconds) s and was stopped (an endless loop?)"
@@ -220,6 +238,43 @@ public final class ScriptEngine: @unchecked Sendable {
         def("sendRequest", { [weak self] (specJSON: String, localsJSON: String) -> String in
             self?.sendRequest(specJSON, locals: Self.decodeLocals(localsJSON)) ?? #"{"error":"engine gone"}"#
         } as @convention(block) (String, String) -> String)
+        let jar = cookieJar
+        func cookieURL(_ s: String) -> URL? {
+            guard let u = URL(string: s.contains("://") ? s : "https://" + s), u.host != nil else { return nil }
+            return u
+        }
+        def("cookieAll", { (url: String) -> String in
+            guard let jar else { return "null" }
+            guard let u = cookieURL(url) else { return "[]" }
+            let list = jar.cookies(for: u).map { c -> [String: Any] in
+                var o: [String: Any] = ["name": c.name, "value": c.value, "domain": c.domain, "path": c.path,
+                                        "secure": c.secure, "httpOnly": c.httpOnly, "hostOnly": c.hostOnly]
+                if let e = c.expires { o["expires"] = ISO8601DateFormatter().string(from: e) }
+                return o
+            }
+            return String(decoding: (try? JSONSerialization.data(withJSONObject: list)) ?? Data("[]".utf8), as: UTF8.self)
+        } as @convention(block) (String) -> String)
+        def("cookieSet", { (url: String, name: String, value: String, optsJSON: String) -> String in
+            guard let jar else { return "Cookie jar is not available here" }
+            guard let u = cookieURL(url) else { return "Invalid URL: \(url)" }
+            let o = (try? JSONSerialization.jsonObject(with: Data(optsJSON.utf8))) as? [String: Any] ?? [:]
+            var expires: Date?
+            if let e = o["expires"] as? String { expires = ISO8601DateFormatter().date(from: e) }
+            else if let e = o["expires"] as? Double { expires = Date(timeIntervalSince1970: e > 1e11 ? e / 1000 : e) }
+            jar.set(u, name: name, value: value, path: o["path"] as? String ?? "/", expires: expires,
+                    secure: o["secure"] as? Bool ?? false, httpOnly: o["httpOnly"] as? Bool ?? false)
+            return ""
+        } as @convention(block) (String, String, String, String) -> String)
+        def("cookieUnset", { (url: String, name: String) -> String in
+            guard let jar else { return "Cookie jar is not available here" }
+            guard let u = cookieURL(url) else { return "Invalid URL: \(url)" }
+            jar.unset(u, name: name); return ""
+        } as @convention(block) (String, String) -> String)
+        def("cookieClear", { (url: String) -> String in
+            guard let jar else { return "Cookie jar is not available here" }
+            guard let u = cookieURL(url) else { return "Invalid URL: \(url)" }
+            jar.clear(u); return ""
+        } as @convention(block) (String) -> String)
         def("uuid", { UUID().uuidString.lowercased() } as @convention(block) () -> String)
         def("uuidv1", { UUIDv1.make() } as @convention(block) () -> String)
         def("randomHex", { (n: Int) -> String in
@@ -239,6 +294,7 @@ public final class ScriptEngine: @unchecked Sendable {
         def("hmac", { (alg: String, m: String, k: String) in Self.hmac(alg, Self.unhex(m), key: Self.unhex(k)) } as @convention(block) (String, String, String) -> String)
 
         ctx.setObject(native, forKeyedSubscript: "__native" as NSString)
+        ctx.evaluateScript(visualizerRendererJS)
         ctx.evaluateScript(postmanPrelude)
         if let e = exception { compileErrors.append("Internal script error: \(e)"); exception = nil }
 

@@ -73,7 +73,7 @@ extension RequestCollection {
         guard let original = item(id) else { return nil }
         func fresh(_ it: CollectionItem) -> CollectionItem {
             switch it {
-            case .request(var r): r.id = UUID(); return .request(r)
+            case .request(var r): r.id = UUID(); r.examples = r.examples.map { var e = $0; e.id = UUID(); return e }; return .request(r)
             case .folder(var f): f.id = UUID(); f.items = f.items.map(fresh); return .folder(f)
             }
         }

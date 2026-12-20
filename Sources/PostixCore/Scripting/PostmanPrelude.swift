@@ -315,20 +315,55 @@ let postmanPrelude = ##"""
     const body = (req.body && req.body._orig === null && raw === '') ? null : raw;
     return { url: req.url.toString(), method: String(req.method || 'GET').toUpperCase(), headers: req.headers._native(), body: body };
   }
-  function parseCookies(headers) {
-    const list = [];
+  function parseCookies(headers, jarList) {
+    const list = Array.isArray(jarList) ? jarList.slice() : [];
     headers.filter(h => h.key.toLowerCase() === 'set-cookie').forEach(h => {
       String(h.value).split(/,(?=\s*[^;,=\s]+=)/).forEach(c => {
         const first = c.split(';')[0]; const i = first.indexOf('=');
-        if (i > 0) list.push({ name: first.slice(0, i).trim(), value: first.slice(i + 1).trim() });
+        const name = i > 0 ? first.slice(0, i).trim() : '';
+        if (name && !list.some(x => x.name === name)) list.push({ name: name, value: first.slice(i + 1).trim() });
       });
     });
     return {
+      one(n) { return list.find(x => x.name === n); },
+      each(fn) { list.forEach(fn); },
+      filter(fn) { return list.filter(fn); },
+      find(fn) { return list.find(fn); },
+      map(fn) { return list.map(fn); },
+      idx(i) { return list[i]; },
+      jar() { return makeJar(); },
       get(n) { const c = list.find(x => x.name === n); return c ? c.value : undefined; },
       has(n) { return list.some(x => x.name === n); },
       toObject() { const o = {}; list.forEach(c => { o[c.name] = c.value; }); return o; },
       all() { return list.slice(); },
       count() { return list.length; },
+    };
+  }
+  // pm.cookies.jar(): Postman's callback API, answered at once from the app's cookie jar.
+  function makeJar() {
+    const N = __native;
+    const done = (cb, err, value) => { if (typeof cb === 'function') cb(err ? new Error(err) : null, value); };
+    const urlOf = u => (u && typeof u === 'object' && typeof u.toString === 'function') ? u.toString() : String(u);
+    return {
+      set(url, name, value, cb) {
+        let opts = {};
+        if (name && typeof name === 'object') { opts = name; cb = value; value = name.value; name = name.name; }
+        const err = N.cookieSet(urlOf(url), String(name), value === undefined || value === null ? '' : String(value), JSON.stringify(opts));
+        done(cb, err || null, err ? undefined : { name: String(name), value: String(value) });
+      },
+      get(url, name, cb) {
+        const all = JSON.parse(N.cookieAll(urlOf(url)));
+        if (all === null) return done(cb, 'Cookie jar is not available here');
+        const c = all.find(x => x.name === String(name));
+        done(cb, null, c ? c.value : undefined);
+      },
+      getAll(url, cb) {
+        const all = JSON.parse(N.cookieAll(urlOf(url)));
+        if (all === null) return done(cb, 'Cookie jar is not available here');
+        done(cb, null, all);
+      },
+      unset(url, name, cb) { const err = N.cookieUnset(urlOf(url), String(name)); done(cb, err || null); },
+      clear(url, cb) { const err = N.cookieClear(urlOf(url)); done(cb, err || null); },
     };
   }
   function makeResponse(r) {
@@ -415,6 +450,75 @@ let postmanPrelude = ##"""
   G.btoa = s => N.hexToBase64(N.latin1ToHex(String(s)));
   G.atob = s => N.hexToLatin1(N.base64ToHex(String(s)));
 
+  // ---------- xml2Json (Postman's legacy helper; xml2js style: attributes in $, text in _, repeated elements as arrays) ----------
+  G.xml2Json = function (xml) {
+    const s = String(xml === undefined || xml === null ? '' : xml);
+    let i = 0;
+    const ent = t => t.replace(/&(lt|gt|amp|quot|apos|#\d+|#x[0-9a-fA-F]+);/g, (m, e) =>
+      e === 'lt' ? '<' : e === 'gt' ? '>' : e === 'amp' ? '&' : e === 'quot' ? '"' : e === 'apos' ? "'" :
+      e[1] === 'x' ? String.fromCodePoint(parseInt(e.slice(2), 16)) : String.fromCodePoint(parseInt(e.slice(1), 10)));
+    const fail = m => { throw new Error('xml2Json: ' + m); };
+    const past = (mark, from) => { const e = s.indexOf(mark, from); if (e < 0) fail('"' + mark + '" missing'); return e + mark.length; };
+    const nameAt = j => { const m = /^<([^\s\/>!?]+)/.exec(s.slice(j, j + 300)); return m ? m[1] : null; };
+    function misc() {
+      for (;;) {
+        while (i < s.length && /\s/.test(s[i])) i++;
+        if (s.startsWith('<?', i)) i = past('?>', i);
+        else if (s.startsWith('<!--', i)) i = past('-->', i);
+        else if (s.startsWith('<!', i)) i = past('>', i);
+        else return;
+      }
+    }
+    function element() {
+      const name = nameAt(i);
+      if (!name) fail('an element was expected at ' + i);
+      i += 1 + name.length;
+      const attrs = {}; let hasAttrs = false;
+      const re = /\s*([^\s=\/>]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/y;
+      for (;;) {
+        re.lastIndex = i; const a = re.exec(s);
+        if (!a) break;
+        attrs[a[1]] = ent(a[2] !== undefined ? a[2] : a[3]); hasAttrs = true; i = re.lastIndex;
+      }
+      while (i < s.length && /\s/.test(s[i])) i++;
+      if (s.startsWith('/>', i)) { i += 2; return hasAttrs ? { $: attrs } : ''; }
+      if (s[i] !== '>') fail('<' + name + '> is broken');
+      i++;
+      const kids = {}; let hasKids = false; let text = '';
+      for (;;) {
+        if (i >= s.length) fail('<' + name + '> is not closed');
+        if (s.startsWith('</', i)) {
+          const e = past('>', i);
+          if (s.slice(i + 2, e - 1).trim() !== name) fail('</' + s.slice(i + 2, e - 1).trim() + '> closes <' + name + '>');
+          i = e; break;
+        }
+        if (s.startsWith('<!--', i)) { i = past('-->', i); continue; }
+        if (s.startsWith('<![CDATA[', i)) { const e = past(']]>', i); text += s.slice(i + 9, e - 3); i = e; continue; }
+        if (s.startsWith('<?', i)) { i = past('?>', i); continue; }
+        if (s[i] === '<') {
+          const n = nameAt(i); const v = element(); hasKids = true;
+          if (!(n in kids)) kids[n] = v;
+          else if (Array.isArray(kids[n])) kids[n].push(v);
+          else kids[n] = [kids[n], v];
+          continue;
+        }
+        const e = s.indexOf('<', i); const end = e < 0 ? s.length : e;
+        text += ent(s.slice(i, end)); i = end;
+      }
+      text = text.trim();
+      if (!hasKids && !hasAttrs) return text;
+      const o = {};
+      if (hasAttrs) o.$ = attrs;
+      if (text) o._ = text;
+      return Object.assign(o, kids);
+    }
+    misc();
+    const root = nameAt(i);
+    if (!root) fail('no root element');
+    const v = element();
+    return { [root]: v };
+  };
+
   // ---------- one script execution ----------
   const compiled = {};
   const PARAMS = ['pm', 'console', 'tests', 'postman', 'request', 'responseBody', 'responseCode', 'responseTime', 'responseHeaders', 'environment', 'globals', 'iteration', 'setTimeout', 'clearTimeout'];
@@ -432,7 +536,7 @@ let postmanPrelude = ##"""
     const tests = [];
     const pending = [];
     const timers = [];
-    state = { input, locals, tests, timers, skip: false, error: null, legacyTests: {}, req: makeRequest(input.request), timerSeq: 0 };
+    state = { input, locals, tests, timers, skip: false, error: null, legacyTests: {}, req: makeRequest(input.request), timerSeq: 0, vis: undefined };
     const st = state;
 
     const console = {};
@@ -449,14 +553,28 @@ let postmanPrelude = ##"""
       toObject() { return JSON.parse(N.varAll(s)); },
       replaceIn(t) { return N.replaceIn(str(t), JSON.stringify(st.locals)); },
     });
+    const data = (() => { try { const d = JSON.parse(input.iterationData || '{}'); return d && typeof d === 'object' && !Array.isArray(d) ? d : {}; } catch (e) { return {}; } })();
+    const dataText = {};
+    Object.keys(data).forEach(k => { const v = data[k]; dataText[k] = v === null || v === undefined ? '' : (typeof v === 'object' ? JSON.stringify(v) : String(v)); });
+    // {{variables}} see data under locals: local > data > environment > collection > globals (as in Postman).
+    const withData = () => JSON.stringify(Object.assign({}, dataText, st.locals));
     const variables = {
-      get(k) { k = String(k); if (Object.prototype.hasOwnProperty.call(st.locals, k)) return st.locals[k]; const v = N.lookup(k); return v === null ? undefined : v; },
+      get(k) { k = String(k); if (Object.prototype.hasOwnProperty.call(st.locals, k)) return st.locals[k]; if (Object.prototype.hasOwnProperty.call(dataText, k)) return dataText[k]; const v = N.lookup(k); return v === null ? undefined : v; },
       set(k, v) { st.locals[String(k)] = str(v); },
       unset(k) { delete st.locals[String(k)]; },
       has(k) { return variables.get(k) !== undefined; },
       clear() { Object.keys(st.locals).forEach(k => delete st.locals[k]); },
-      toObject() { return Object.assign(JSON.parse(N.varAll('globals')), JSON.parse(N.varAll('collection')), JSON.parse(N.varAll('environment')), st.locals); },
-      replaceIn(t) { return N.replaceIn(str(t), JSON.stringify(st.locals)); },
+      toObject() { return Object.assign(JSON.parse(N.varAll('globals')), JSON.parse(N.varAll('collection')), JSON.parse(N.varAll('environment')), dataText, st.locals); },
+      replaceIn(t) { return N.replaceIn(str(t), withData()); },
+    };
+    const iterationData = {
+      get(k) { k = String(k); return Object.prototype.hasOwnProperty.call(data, k) ? data[k] : undefined; },
+      has(k) { return Object.prototype.hasOwnProperty.call(data, String(k)); },
+      toObject() { return JSON.parse(JSON.stringify(data)); },
+      toJSON() { return JSON.parse(JSON.stringify(data)); },
+      unset(k) { delete data[String(k)]; delete dataText[String(k)]; },
+      set() {},
+      replaceIn(t) { return N.replaceIn(str(t), withData()); },
     };
     function test(name, fn) {
       const record = (passed, error) => tests.push({ name: String(name), passed: passed, error: error === undefined ? null : error, skipped: false });
@@ -473,22 +591,29 @@ let postmanPrelude = ##"""
     const pm = {
       info: { eventName: kind, iteration: input.iteration, iterationCount: input.iterationCount, requestName: input.requestName || 'Request', requestId: input.requestId },
       environment: scope('environment'), collectionVariables: scope('collection'), globals: scope('globals'), variables: variables,
-      iterationData: { get() { return undefined; }, has() { return false; }, toObject() { return {}; }, unset() {}, set() {} },
+      iterationData: iterationData,
       request: st.req,
       response: response,
-      cookies: response ? parseCookies(response.headers.all()) : parseCookies([]),
+      cookies: parseCookies(response ? response.headers.all() : [], (() => { try { return JSON.parse(N.cookieAll(N.replaceIn(st.req.url.toString(), withData()))); } catch (e) { return null; } })()),
       test: test,
       expect: expect,
       execution: { skipRequest() { st.skip = true; }, setNextRequest() {}, location: input.location || [] },
       setNextRequest() {},
       sendRequest(spec, cb) {
-        const out = JSON.parse(N.sendRequest(JSON.stringify(normalizeSend(spec)), JSON.stringify(st.locals)));
+        const out = JSON.parse(N.sendRequest(JSON.stringify(normalizeSend(spec)), withData()));
         const err = out.error ? new Error(out.error) : null;
         const res = err ? null : makeResponse(out);
         if (typeof cb === 'function') { try { cb(err, res); } catch (e) { st.error = st.error || errText(e); } return undefined; }
         return err ? Promise.reject(err) : Promise.resolve(res);
       },
-      visualizer: { set() {}, clear() {} },
+      visualizer: {
+        set(template, data, options) {
+          let json = 'null';
+          try { json = data === undefined ? 'null' : JSON.stringify(data); } catch (e) { throw new Error('pm.visualizer.set: data could not be turned into JSON (' + errText(e) + ')'); }
+          st.vis = { template: str(template), data: json === undefined ? 'null' : json };
+        },
+        clear() { st.vis = null; },
+      },
       require: G.require,
     };
     const legacyTests = st.legacyTests;
@@ -551,7 +676,14 @@ let postmanPrelude = ##"""
     const st = state;
     Object.keys(st.legacyTests).forEach(k => st.tests.push({ name: k, passed: !!st.legacyTests[k], error: st.legacyTests[k] ? null : 'tests["' + k + '"] is false', skipped: false }));
     const locals = {}; Object.keys(st.locals).forEach(k => { locals[k] = str(st.locals[k]); });
-    const out = { request: nativeRequest(st.req), locals, skip: st.skip, error: st.error, tests: st.tests };
+    // vis: undefined = not touched, null = pm.visualizer.clear(), object = set
+    let visualizer = null;
+    if (st.vis && typeof G.__visualize === 'function') {
+      const r = JSON.parse(G.__visualize(st.vis.template, st.vis.data));
+      visualizer = { template: st.vis.template, data: st.vis.data, html: r.html || '', error: r.error || null };
+    }
+    const out = { request: nativeRequest(st.req), locals, skip: st.skip, error: st.error, tests: st.tests,
+      visualizer, visualizerCleared: st.vis === null };
     state = null;
     return JSON.stringify(out);
   };

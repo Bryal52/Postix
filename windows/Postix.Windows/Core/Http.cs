@@ -145,6 +145,11 @@ public static class Http
         list.Add(new("Host", Uri.TryCreate(spec.Url.Contains("://") ? spec.Url : "http://" + spec.Url, UriKind.Absolute, out var u) ? u.Authority : "<calculated>"));
         if (spec.Auth.Type == AuthType.bearer && !Has("Authorization")) list.Add(new("Authorization", "Bearer <token>"));
         if (spec.Auth.Type == AuthType.basic && !Has("Authorization")) list.Add(new("Authorization", "Basic <calculated>"));
+        if (spec.Auth.Type == AuthType.oauth2 && !Has("Authorization")) list.Add(new("Authorization", spec.Auth.OAuthHeaderPrefix + " <OAuth 2.0 token>"));
+        if (spec.Auth.Type == AuthType.digest && !Has("Authorization")) list.Add(new("Authorization", "Digest <answers the server's challenge>"));
+        if (spec.Auth.Type == AuthType.awsv4) { list.Add(new("X-Amz-Date", "<now>")); list.Add(new("Authorization", "AWS4-HMAC-SHA256 <signature>")); }
+        if (spec.Auth.Type == AuthType.jwt && spec.Auth.JwtInHeader && !Has("Authorization")) list.Add(new("Authorization", (spec.Auth.JwtHeaderPrefix.Trim() + " <JWT signed on send>").Trim()));
+        if (spec.Auth.Type == AuthType.ntlm && !Has("Authorization")) list.Add(new("Authorization", "NTLM <answers the server's challenge>"));
         if (spec.Body.Mode != BodyMode.none)
         {
             if (!Has("Content-Type")) list.Add(new("Content-Type", spec.Body.Mode switch
@@ -163,9 +168,46 @@ public static class Http
 
     public static readonly string UserAgent = "Postix/" + (typeof(Http).Assembly.GetName().Version?.ToString(3) ?? "1.0.0");
 
-    static readonly HttpClient Strict = MakeClient(true), Lenient = MakeClient(false);
+    /// Clients by (verify SSL, settings generation, client certificate): rebuilt when Settings → Certificates & Proxy change.
+    static readonly Dictionary<(bool, int, Guid?), HttpClient> Clients = new();
+    /// Hosts that asked for a client certificate we didn't have (for a clear error).
+    static NetworkConfig? clientsFor;
+    static readonly HashSet<string> CertificateAsked = new(StringComparer.OrdinalIgnoreCase);
 
-    static HttpClient MakeClient(bool verify)
+    /// Settings → Certificates & Proxy, unless switched off in Settings → Features (system defaults then).
+    static NetworkConfig? Net => Feature.IsOn(Feature.CertificatesProxy) ? NetworkConfig.Shared : null;
+
+    static HttpClient Client(bool verify, Uri url)
+    {
+        var net = Net;
+        var gen = net?.Generation ?? 0;
+        var row = net?.Certificate(url.Host, url.Port);
+        var cert = url.Scheme == Uri.UriSchemeHttps && row != null ? net!.Identity(url.Host, url.Port) : null;   // throws CertificateException
+        var key = (verify, gen, cert == null ? (Guid?)null : row!.Id);
+        lock (Clients)
+        {
+            // Old clients are dropped, not disposed: a request may still be using one.
+            if (!ReferenceEquals(clientsFor, net)) { Clients.Clear(); clientsFor = net; }
+            if (Clients.TryGetValue(key, out var c)) return c;
+            foreach (var old in Clients.Keys.Where(k => k.Item2 != gen).ToList()) Clients.Remove(old);
+            c = MakeClient(verify, net, cert);
+            Clients[key] = c;
+            return c;
+        }
+    }
+
+    /// A client of its own on ONE connection, for handshakes that authenticate the connection (NTLM).
+    /// With `credentials` the system answers the challenge (Windows SSPI). Dispose it when done.
+    public static HttpClient DedicatedClient(bool verify, Uri url, ICredentials? credentials = null)
+    {
+        var net = Net;
+        var row = net?.Certificate(url.Host, url.Port);
+        var cert = url.Scheme == Uri.UriSchemeHttps && row != null ? net!.Identity(url.Host, url.Port) : null;
+        return MakeClient(verify, net, cert, maxConnections: 1, credentials: credentials);
+    }
+
+    static HttpClient MakeClient(bool verify, NetworkConfig? net, System.Security.Cryptography.X509Certificates.X509Certificate2? cert,
+                                 int maxConnections = 64, ICredentials? credentials = null)
     {
         var h = new SocketsHttpHandler
         {
@@ -173,9 +215,25 @@ public static class Http
             UseCookies = false,
             AutomaticDecompression = DecompressionMethods.All,
             PooledConnectionLifetime = TimeSpan.FromMinutes(5),
-            MaxConnectionsPerServer = 64,
+            MaxConnectionsPerServer = maxConnections,
+            // Never a system login prompt: a login is answered only when Postix was given one.
+            Credentials = credentials,
+            PreAuthenticate = false,
         };
         if (!verify) h.SslOptions.RemoteCertificateValidationCallback = (_, _, _, _) => true;
+        // mTLS: the certificate set up for this host, and only for it; otherwise note that the server asked.
+        h.SslOptions.LocalCertificateSelectionCallback = (_, targetHost, _, _, issuers) =>
+        {
+            if (cert != null) return cert;
+            if (issuers is { Length: > 0 }) lock (CertificateAsked) CertificateAsked.Add(targetHost);
+            return null!;
+        };
+        if (cert != null) h.SslOptions.ClientCertificates = new System.Security.Cryptography.X509Certificates.X509CertificateCollection { cert };
+        switch (net?.Settings.Proxy.Mode)
+        {
+            case ProxyMode.none: h.UseProxy = false; break;
+            case ProxyMode.custom when net.Proxy() is { } proxy: h.UseProxy = true; h.Proxy = proxy; break;
+        }
         return new HttpClient(h) { Timeout = Timeout.InfiniteTimeSpan };
     }
 
@@ -185,10 +243,14 @@ public static class Http
 
     static readonly string[] Credentials = { "Authorization", "Cookie", "Proxy-Authorization" };
 
-    public static async Task<HttpResult> Send(ResolvedRequest req, CancellationToken cancel)
+    /// `via`: a client of the caller's (NTLM's single connection); redirects then stay on it.
+    public static async Task<HttpResult> Send(ResolvedRequest req, CancellationToken cancel, HttpClient? via = null)
     {
         if (req.Url.Scheme != Uri.UriSchemeHttp && req.Url.Scheme != Uri.UriSchemeHttps) throw new SendException("Only http:// and https:// URLs can be sent");
-        var client = req.VerifySsl ? Strict : Lenient;
+        if (NetworkMode.BlockReason(req.Url) is { } blocked) { NetworkMode.Blocked(); throw new SendException(blocked); }
+        HttpClient client;
+        try { client = via ?? Client(req.VerifySsl, req.Url); }
+        catch (CertificateException e) { throw new SendException(e.Message); }
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancel);
         timeout.CancelAfter(req.TimeoutMs);
         var sw = Stopwatch.StartNew();
@@ -200,6 +262,9 @@ public static class Http
         {
             for (int hop = 0; ; hop++)
             {
+                // Offline: a redirect to a non-local host doesn't leave either (the first hop is checked above).
+                if (hop > 0 && NetworkMode.BlockReason(url) is { } offline) { NetworkMode.Blocked(); throw new SendException(offline); }
+                if (hop > 0 && via == null) { try { client = Client(req.VerifySsl, url); } catch (CertificateException e) { throw new SendException(e.Message); } }
                 using var msg = new HttpRequestMessage(new HttpMethod(method), url);
                 if (body != null) msg.Content = new ByteArrayContent(body);
                 foreach (var h in headers)
@@ -214,6 +279,13 @@ public static class Http
 
                 using var resp = await client.SendAsync(msg, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
                 var code = (int)resp.StatusCode;
+                if (code == 407 && Net is { } net && net.ViaCustomProxy(url))
+                {
+                    var user = net.Settings.Proxy.Username;
+                    throw new SendException(user.Length == 0
+                        ? "The proxy asks for a login (407). Add a username and password in Settings → Certificates & Proxy."
+                        : $"The proxy did not accept the login for \"{user}\" (407). Check it in Settings → Certificates & Proxy.");
+                }
                 if (req.FollowRedirects && code is 301 or 302 or 303 or 307 or 308 && resp.Headers.Location != null && hop < 10)
                 {
                     var next = resp.Headers.Location.IsAbsoluteUri ? resp.Headers.Location : new Uri(url, resp.Headers.Location);
@@ -259,8 +331,43 @@ public static class Http
         }
         catch (HttpRequestException e)
         {
-            throw new SendException(e.InnerException?.Message ?? e.Message);
+            throw new SendException(Explain(e, url));
         }
+    }
+
+    /// What went wrong, in words that say what to do: offline, no such host, nothing listening.
+    public static string Explain(HttpRequestException e, Uri url)
+    {
+        var target = url.IsDefaultPort ? url.Host : $"{url.Host}:{url.Port}";
+        var socket = e.InnerException as System.Net.Sockets.SocketException ?? e.InnerException?.InnerException as System.Net.Sockets.SocketException;
+        if (Net is { } net && net.ViaCustomProxy(url))
+        {
+            var p = net.Settings.Proxy;
+            var proxy = $"{p.Host.Trim()}:{p.Port}";
+            if (socket?.SocketErrorCode is System.Net.Sockets.SocketError.ConnectionRefused or System.Net.Sockets.SocketError.HostNotFound or System.Net.Sockets.SocketError.TimedOut
+                || e.HttpRequestError == HttpRequestError.ProxyTunnelError)
+                return $"Could not reach the proxy {proxy}, or it refused the connection. Is it running? Change it in Settings → Certificates & Proxy.";
+        }
+        if (url.Scheme == Uri.UriSchemeHttps && e.HttpRequestError == HttpRequestError.SecureConnectionError)
+        {
+            bool asked; lock (CertificateAsked) asked = CertificateAsked.Contains(url.Host);
+            if (asked && Net?.Certificate(url.Host, url.Port) == null)
+                return $"{target} asks for a client certificate. Add one for this host in Settings → Certificates & Proxy.";
+        }
+        switch (socket?.SocketErrorCode)
+        {
+            case System.Net.Sockets.SocketError.NetworkDown or System.Net.Sockets.SocketError.NetworkUnreachable:
+                return "No internet connection. Requests to localhost and your local network still work.";
+            case System.Net.Sockets.SocketError.HostNotFound or System.Net.Sockets.SocketError.NoData or System.Net.Sockets.SocketError.TryAgain:
+                return $"Could not find host \"{url.Host}\". Check the address, or your internet connection.";
+            case System.Net.Sockets.SocketError.ConnectionRefused:
+                return $"Could not connect to {target}: nothing answered there. Is the server running?";
+            case System.Net.Sockets.SocketError.HostUnreachable:
+                return $"Could not reach {target}. Check your network connection.";
+        }
+        if (e.HttpRequestError == HttpRequestError.NameResolutionError)
+            return $"Could not find host \"{url.Host}\". Check the address, or your internet connection.";
+        return e.InnerException?.Message ?? e.Message;
     }
 
     public static string Reason(int code) => code switch

@@ -57,9 +57,46 @@ public static class Postman
             "bearer" => new Auth { Type = AuthType.bearer, Token = Get("bearer", "token") },
             "basic" => new Auth { Type = AuthType.basic, Username = Get("basic", "username"), Password = Get("basic", "password") },
             "apikey" => new Auth { Type = AuthType.apikey, ApiKey = Get("apikey", "key"), ApiValue = Get("apikey", "value"), ApiInHeader = Get("apikey", "in") != "query" },
+            "digest" => new Auth { Type = AuthType.digest, Username = Get("digest", "username"), Password = Get("digest", "password") },
+            "jwt" => new Auth
+            {
+                Type = AuthType.jwt,
+                JwtAlgorithm = JwtAlgorithms.All.Contains(Get("jwt", "algorithm").ToUpperInvariant()) ? Get("jwt", "algorithm").ToUpperInvariant() : "HS256",
+                JwtSecret = Get("jwt", "secret"), JwtSecretBase64 = Get("jwt", "isSecretBase64Encoded") == "true", JwtPrivateKey = Get("jwt", "privateKey"),
+                JwtPayload = Get("jwt", "payload") is { Length: > 0 } pl ? pl : new Auth().JwtPayload,
+                JwtHeader = Get("jwt", "header") is { Length: > 0 } hd ? hd : "{}",
+                JwtInHeader = Get("jwt", "addTokenTo") != "queryParam",
+                JwtHeaderPrefix = Get("jwt", "headerPrefix") is { Length: > 0 } px || Get("jwt", "addTokenTo") == "header" ? Get("jwt", "headerPrefix") : "Bearer",
+                JwtQueryKey = Get("jwt", "queryParamKey") is { Length: > 0 } qk ? qk : "token",
+            },
+            "ntlm" => new Auth { Type = AuthType.ntlm, Username = Get("ntlm", "username"), Password = Get("ntlm", "password"), NtlmDomain = Get("ntlm", "domain"), NtlmWorkstation = Get("ntlm", "workstation") },
+            "awsv4" => new Auth
+            {
+                Type = AuthType.awsv4, AwsAccessKey = Get("awsv4", "accessKey"), AwsSecretKey = Get("awsv4", "secretKey"), AwsSessionToken = Get("awsv4", "sessionToken"),
+                AwsRegion = Get("awsv4", "region") is { Length: > 0 } rg ? rg : "us-east-1", AwsService = Get("awsv4", "service") is { Length: > 0 } sv ? sv : "execute-api",
+            },
+            "oauth2" => new Auth
+            {
+                Type = AuthType.oauth2,
+                OAuthGrant = Get("oauth2", "grant_type") switch { "client_credentials" => OAuthGrant.clientCredentials, "password_credentials" => OAuthGrant.password, _ => OAuthGrant.authorizationCode },
+                OAuthPkce = Get("oauth2", "grant_type") is "authorization_code_with_pkce" or "",
+                OAuthAuthUrl = Get("oauth2", "authUrl"), OAuthTokenUrl = Get("oauth2", "accessTokenUrl"),
+                OAuthCallbackUrl = Get("oauth2", "redirect_uri") is { Length: > 0 } cb ? cb : OAuth2.DefaultCallback,
+                OAuthClientId = Get("oauth2", "clientId"), OAuthClientSecret = Get("oauth2", "clientSecret"), OAuthScope = Get("oauth2", "scope"),
+                OAuthClientAuthHeader = Get("oauth2", "client_authentication") != "body",
+                OAuthHeaderPrefix = Get("oauth2", "headerPrefix") is { Length: > 0 } hp ? hp : "Bearer",
+                Username = Get("oauth2", "username"), Password = Get("oauth2", "password"),
+            },
             _ => new Auth(),
         };
     }
+
+    /// Postman's auth parameter list, keys sorted (a stable file).
+    static JsonObject AuthOut(string type, SortedDictionary<string, string> values) => new()
+    {
+        ["type"] = type,
+        [type] = new JsonArray(values.Select(kv => (JsonNode)new JsonObject { ["key"] = kv.Key, ["value"] = kv.Value, ["type"] = "string" }).ToArray()),
+    };
 
     static List<KV> Rows(JsonNode? n) => n is JsonArray a
         ? a.OfType<JsonObject>().Select(r => new KV(S(r["key"]), S(r["value"]), !(r["disabled"]?.GetValue<bool>() ?? false))).ToList()
@@ -75,8 +112,17 @@ public static class Postman
         };
         var auth = ReadAuth(root["auth"]);
         c.Items = Items(root["item"], auth);
+        c.Desc = Description(root["info"]?["description"]);
         return c;
     }
+
+    /// A description is a string, or {"content": "...", "type": "text/markdown"}.
+    static string Description(JsonNode? n) => n switch
+    {
+        JsonValue => S(n),
+        JsonObject o => S(o["content"]),
+        _ => "",
+    };
 
     static List<Node> Items(JsonNode? items, Auth? inherited)
     {
@@ -89,6 +135,7 @@ public static class Postman
             {
                 var f = Node.Folder(S(it["name"]), Items(it["item"], ReadAuth(it["auth"]) ?? inherited));
                 f.Scripts = scripts;
+                f.Desc = Description(it["description"]);
                 list.Add(f);
                 continue;
             }
@@ -133,7 +180,17 @@ public static class Postman
                     }
                 }
             }
-            list.Add(Node.Request(S(it["name"]) is { Length: > 0 } name ? name : spec.Url, spec, scripts));
+            var node = Node.Request(S(it["name"]) is { Length: > 0 } name ? name : spec.Url, spec, scripts);
+            node.Examples = PostmanExamples.Import(it["response"], spec);
+            // Postix's own gRPC requests ride along under a key Postman ignores (same as the Mac).
+            if (it["postixGrpc"] is JsonObject g)
+            {
+                try { spec.Grpc = JsonSerializer.Deserialize<Postix.Core.Grpc.GrpcSpec>(g.ToJsonString(), Json.Options); spec.Method = "GRPC"; } catch { }
+            }
+            // Postman keeps a request's description on its "request"; some exports put it on the item.
+            node.Desc = Description((r as JsonObject)?["description"]);
+            if (node.Desc.Length == 0) node.Desc = Description(it["description"]);
+            list.Add(node);
         }
         return list;
     }
@@ -145,6 +202,7 @@ public static class Postman
             ["info"] = new JsonObject { ["_postman_id"] = c.Id.ToString(), ["name"] = c.Name, ["schema"] = "https://schema.getpostman.com/json/collection/v2.1.0/collection.json" },
             ["item"] = new JsonArray(c.Items.Select(ExportNode).ToArray()),
         };
+        if (c.Desc.Length > 0) root["info"]!["description"] = c.Desc;
         if (Events(c.Scripts) is { } ev) root["event"] = ev;
         if (c.Variables.Count > 0) root["variable"] = RowsOut(c.Variables);
         return root.ToJsonString(new JsonSerializerOptions { WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
@@ -169,7 +227,7 @@ public static class Postman
     static JsonNode ExportNode(Node n)
     {
         var o = new JsonObject { ["name"] = n.Name };
-        if (n.IsFolder) o["item"] = new JsonArray(n.Items.Select(ExportNode).ToArray());
+        if (n.IsFolder) { o["item"] = new JsonArray(n.Items.Select(ExportNode).ToArray()); if (n.Desc.Length > 0) o["description"] = n.Desc; }
         else
         {
             var s = n.Spec ?? new RequestSpec();
@@ -181,6 +239,27 @@ public static class Postman
                     r["auth"] = new JsonObject { ["type"] = "basic", ["basic"] = new JsonArray(new JsonObject { ["key"] = "username", ["value"] = s.Auth.Username }, new JsonObject { ["key"] = "password", ["value"] = s.Auth.Password }) }; break;
                 case AuthType.apikey:
                     r["auth"] = new JsonObject { ["type"] = "apikey", ["apikey"] = new JsonArray(new JsonObject { ["key"] = "key", ["value"] = s.Auth.ApiKey }, new JsonObject { ["key"] = "value", ["value"] = s.Auth.ApiValue }, new JsonObject { ["key"] = "in", ["value"] = s.Auth.ApiInHeader ? "header" : "query" }) }; break;
+                case AuthType.digest: r["auth"] = AuthOut("digest", new() { ["username"] = s.Auth.Username, ["password"] = s.Auth.Password }); break;
+                case AuthType.jwt:
+                    r["auth"] = AuthOut("jwt", new()
+                    {
+                        ["algorithm"] = s.Auth.JwtAlgorithm, ["secret"] = s.Auth.JwtSecret, ["isSecretBase64Encoded"] = s.Auth.JwtSecretBase64 ? "true" : "false",
+                        ["privateKey"] = s.Auth.JwtPrivateKey, ["payload"] = s.Auth.JwtPayload, ["header"] = s.Auth.JwtHeader,
+                        ["addTokenTo"] = s.Auth.JwtInHeader ? "header" : "queryParam", ["headerPrefix"] = s.Auth.JwtHeaderPrefix, ["queryParamKey"] = s.Auth.JwtQueryKey,
+                    }); break;
+                case AuthType.ntlm:
+                    r["auth"] = AuthOut("ntlm", new() { ["username"] = s.Auth.Username, ["password"] = s.Auth.Password, ["domain"] = s.Auth.NtlmDomain, ["workstation"] = s.Auth.NtlmWorkstation }); break;
+                case AuthType.awsv4:
+                    r["auth"] = AuthOut("awsv4", new() { ["accessKey"] = s.Auth.AwsAccessKey, ["secretKey"] = s.Auth.AwsSecretKey, ["region"] = s.Auth.AwsRegion, ["service"] = s.Auth.AwsService, ["sessionToken"] = s.Auth.AwsSessionToken }); break;
+                case AuthType.oauth2:
+                    var a = s.Auth;
+                    var grant = a.OAuthGrant switch { OAuthGrant.clientCredentials => "client_credentials", OAuthGrant.password => "password_credentials", _ => a.OAuthPkce ? "authorization_code_with_pkce" : "authorization_code" };
+                    r["auth"] = AuthOut("oauth2", new()
+                    {
+                        ["grant_type"] = grant, ["authUrl"] = a.OAuthAuthUrl, ["accessTokenUrl"] = a.OAuthTokenUrl, ["redirect_uri"] = a.OAuthCallbackUrl,
+                        ["clientId"] = a.OAuthClientId, ["clientSecret"] = a.OAuthClientSecret, ["scope"] = a.OAuthScope,
+                        ["client_authentication"] = a.OAuthClientAuthHeader ? "header" : "body", ["headerPrefix"] = a.OAuthHeaderPrefix, ["username"] = a.Username, ["password"] = a.Password,
+                    }); break;
             }
             var b = s.Body;
             switch (b.Mode)
@@ -203,7 +282,10 @@ public static class Postman
                 case BodyMode.binary: r["body"] = new JsonObject { ["mode"] = "file", ["file"] = new JsonObject { ["src"] = b.BinaryPath } }; break;
                 case BodyMode.graphql: r["body"] = new JsonObject { ["mode"] = "graphql", ["graphql"] = new JsonObject { ["query"] = b.GraphqlQuery, ["variables"] = b.GraphqlVariables } }; break;
             }
+            if (n.Desc.Length > 0) r["description"] = n.Desc;
             o["request"] = r;
+            if (n.Examples is { Count: > 0 } ex) o["response"] = PostmanExamples.Export(ex);
+            if (n.Spec?.Grpc is { } grpc) o["postixGrpc"] = JsonNode.Parse(JsonSerializer.Serialize(grpc, Json.Compact));
         }
         if (Events(n.Scripts) is { } ev) o["event"] = ev;
         return o;

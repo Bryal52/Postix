@@ -88,6 +88,29 @@ public static class VariableHint
 {
     public sealed record Layer(string Scope, IEnumerable<EnvVariable> Values);
 
+    static readonly System.Text.RegularExpressions.Regex[] NamePatterns =
+    {
+        new(@"""([A-Za-z_$][\w$.-]*)""\s*:\s*""?$"),                                       // JSON
+        new(@"(?:^|[?&;\s])([A-Za-z_][\w.-]*)=$"),                                          // query / form
+        new(@"^\s*([A-Za-z][\w-]*)\s*:\s*$", System.Text.RegularExpressions.RegexOptions.Multiline),   // header line
+    };
+
+    /// "Set as Variable": a name for the selected value from what stands just before it (the same rules as on the Mac).
+    public static string SuggestName(string before)
+    {
+        var tail = before.Length > 200 ? before[^200..] : before;
+        foreach (var re in NamePatterns)
+            if (re.Match(tail) is { Success: true } m) return m.Groups[1].Value;
+        return "";
+    }
+
+    /// A name a variable may have: not empty, no braces, no $ (dynamic variables), no spaces at the ends.
+    public static string? ValidName(string? name)
+    {
+        var n = (name ?? "").Trim();
+        return n.Length == 0 || n.Contains('{') || n.Contains('}') || n.StartsWith('$') || n.Contains('\n') ? null : n;
+    }
+
     public static VariableInfo Info(string name, IEnumerable<Layer> layers)
     {
         if (name.StartsWith('$'))

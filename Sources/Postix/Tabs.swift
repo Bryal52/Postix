@@ -5,6 +5,8 @@ import PostixCore
 /// Sections under the URL bar, as in Postman.
 enum EditorTab: String, CaseIterable, Identifiable, Codable {
     case params = "Params", auth = "Authorization", headers = "Headers", body = "Body", scripts = "Scripts", settings = "Settings"
+    /// The saved request's description (Markdown), for the exported documentation. Request tabs only.
+    case docs = "Docs"
     var id: String { rawValue }
 
     init(from decoder: Decoder) throws {
@@ -26,6 +28,10 @@ enum TabKind: Codable, Equatable, Hashable {
     case runner(UUID)
     /// A flow: steps run one after another.
     case flow(UUID)
+    /// A saved response example, read-only.
+    case example(UUID)
+    /// The mock server of a collection.
+    case mock(UUID)
 }
 
 /// Chrome's tab-group colours.
@@ -120,6 +126,9 @@ struct RequestTab: Codable, Identifiable, Equatable {
         return saved.spec != spec || saved.scripts != scripts || saved.name != (customName ?? "")
     }
 
+    /// Not in a collection yet, or changed since it was saved: the tab shows "*Name".
+    var isUnsaved: Bool { kind == .request && (source == nil || isDirty) }
+
     /// "POST /pay", or the custom name.
     var name: String {
         if let n = customName?.trimmingCharacters(in: .whitespaces), !n.isEmpty { return n }
@@ -164,12 +173,23 @@ struct TabsFile: Codable {
 enum TabStore {
     static var fileURL: URL { WorkspaceStore.defaultDirectory.appendingPathComponent("tabs.json") }
 
+    /// Open tabs hold unsaved requests (URLs, tokens typed into fields), so the file is encrypted like the rest.
     static func load() -> TabsFile? {
         guard let data = try? Data(contentsOf: fileURL) else { return nil }
-        return try? JSONDecoder().decode(TabsFile.self, from: data)
+        let plain = SealedFile.isSealed(data) ? DataKey.app.flatMap { SealedFile.open(data, key: $0) } : data
+        guard let plain else { Log.error("store", "tabs.json could not be decrypted: the tabs start empty and the file is kept"); keepUnreadable(); return nil }
+        return try? JSONDecoder().decode(TabsFile.self, from: plain)
     }
 
     static func save(_ f: TabsFile) throws {
-        try SecureFile.write(JSONEncoder().encode(f), to: fileURL)
+        let plain = try JSONEncoder().encode(f)
+        let key = Features.encryptFiles ? DataKey.app : nil
+        try SecureFile.write(key.map { try SealedFile.seal(plain, key: $0) } ?? plain, to: fileURL)
+    }
+
+    /// A tabs file this Mac user can't decrypt is moved aside before it would be overwritten.
+    private static func keepUnreadable() {
+        let aside = fileURL.deletingLastPathComponent().appendingPathComponent("tabs-unreadable-\(Int(Date().timeIntervalSince1970)).json")
+        try? FileManager.default.moveItem(at: fileURL, to: aside)
     }
 }

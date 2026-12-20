@@ -47,12 +47,42 @@ public final class KeychainVault: SecretVault, @unchecked Sendable {
 
     public func remove(_ id: String) { SecItemDelete(query(id) as CFDictionary) }
 
-    /// A random 256-bit key kept under `id`, made on first use; nil when the keychain can't be used.
-    public func key(_ id: String) -> SymmetricKey? {
+}
+
+public extension SecretVault {
+    /// A random 256-bit key kept under `id`, made on first use; nil when the vault can't be used.
+    func key(_ id: String) -> SymmetricKey? {
         if let s = get(id), let d = Data(base64Encoded: s), d.count == 32 { return SymmetricKey(data: d) }
         let k = SymmetricKey(size: .bits256)
         let b64 = k.withUnsafeBytes { Data($0).base64EncodedString() }
         return set(id, b64) && get(id) == b64 ? k : nil
+    }
+}
+
+/// Features that can be switched on and off in Settings → Features (all off until switched on).
+public enum Features {
+    public static let encryptFilesKey = "feature.encryptFiles"
+    public static let passwordExportKey = "feature.passwordExport"
+    public static let appLockKey = "feature.appLock"
+    /// Collections, environments, globals, flows, tabs and state written encrypted (key in the Keychain).
+    public static var encryptFiles: Bool { UserDefaults.standard.bool(forKey: encryptFilesKey) }
+    /// "Export with Password…" in the collection and environment menus.
+    public static var passwordExport: Bool { UserDefaults.standard.bool(forKey: passwordExportKey) }
+    /// "Lock Postix with Touch ID" in the Postix menu.
+    public static var appLock: Bool { UserDefaults.standard.bool(forKey: appLockKey) }
+}
+
+/// The key that encrypts Postix's data files (collections, environments, globals, flows, tabs, state).
+public enum DataKey {
+    public static let id = "data-key"
+    nonisolated(unsafe) private static var cached: SymmetricKey?
+    private static let lock = NSLock()
+    /// The app's key from the Keychain, made on first use; nil when the Keychain can't be used.
+    public static var app: SymmetricKey? {
+        lock.lock(); defer { lock.unlock() }
+        if let cached { return cached }
+        cached = KeychainVault.app.key(id)
+        return cached
     }
 }
 

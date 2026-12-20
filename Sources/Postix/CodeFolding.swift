@@ -78,12 +78,6 @@ final class FoldingController: NSObject, NSLayoutManagerDelegate {
         return true
     }
 
-    func unfoldAll() {
-        guard !folds.isEmpty else { return }
-        folds = [:]
-        rebuildHidden(invalidate: NSRange(location: 0, length: storage.length))
-    }
-
     private func rebuildHidden(invalidate range: NSRange) {
         var ranges: [NSRange] = []
         for (open, close) in folds.sorted(by: { $0.key < $1.key }) where close > open + 1 {
@@ -168,6 +162,8 @@ final class FoldingLayoutManager: NSLayoutManager {
 final class FoldGutter: NSRulerView {
     private weak var controller: FoldingController?
     private var hoverLine: Int?
+    /// Line numbers drawn last time (1-based), for the UI check.
+    private(set) var drawnNumbers: [Int] = []
 
     init(scrollView: NSScrollView, controller: FoldingController) {
         self.controller = controller
@@ -201,11 +197,9 @@ final class FoldGutter: NSRulerView {
         let inset = tv.textContainerOrigin
         let numberFont = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
         var lastLine = -1
-        lm.enumerateLineFragments(forGlyphRange: glyphs) { frag, _, _, glyphRange, _ in
-            let char = lm.characterIndexForGlyph(at: glyphRange.location)
-            let line = c.line(of: char)
-            guard line != lastLine else { return }   // wrapped continuation of the same line
-            lastLine = line
+        drawnNumbers = []
+        func drawLine(_ line: Int, _ frag: NSRect) {
+            drawnNumbers.append(line + 1)
             let y = self.convert(NSPoint(x: 0, y: frag.minY + inset.y), from: tv).y
             let isError = c.errorLine == line
             let red = NSColor(srgbRed: 0.94, green: 0.27, blue: 0.27, alpha: 1)
@@ -236,6 +230,17 @@ final class FoldGutter: NSRulerView {
                     tinted.draw(in: NSRect(x: self.ruleThickness - 14, y: y + (frag.height - s.height) / 2, width: s.width, height: s.height))
                 }
             }
+        }
+        lm.enumerateLineFragments(forGlyphRange: glyphs) { frag, _, _, glyphRange, _ in
+            let line = c.line(of: lm.characterIndexForGlyph(at: glyphRange.location))
+            guard line != lastLine else { return }   // wrapped continuation of the same line
+            lastLine = line
+            drawLine(line, frag)
+        }
+        // The empty line after a final newline (or an empty editor) has no glyphs: AppKit lays it out separately.
+        let extra = lm.extraLineFragmentRect
+        if extra.height > 0, extra.offsetBy(dx: 0, dy: inset.y).intersects(visible), c.lineStarts.count - 1 != lastLine {
+            drawLine(c.lineStarts.count - 1, extra)
         }
     }
 

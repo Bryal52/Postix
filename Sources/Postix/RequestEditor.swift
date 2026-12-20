@@ -9,6 +9,7 @@ struct URLBar: View {
     @Binding var tab: RequestTab
     let onImport: (String) -> Void
     @UIState private var showImport = false
+    @UIState private var showCode = false
     @UIState private var importText = ""
 
     private var running: Bool { app.runningTabs.contains(tab.id) }
@@ -62,7 +63,7 @@ struct URLBar: View {
             .keyboardShortcut("s", modifiers: .command)
             .help(tab.source == nil ? "Save to a collection (⌘S)" : "Save changes (⌘S)")
             Button {
-                PopupMenu.show([
+                PopupMenu.show((Feature.generateCode.isOn ? [("Generate Code…", { showCode = true })] : []) + [
                     ("Copy as cURL", {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(tab.request.curlString(), forType: .string)
@@ -75,8 +76,9 @@ struct URLBar: View {
                     .foregroundStyle(Brand.accent)
             }
             .buttonStyle(QuietButtonStyle(square: true))
-            .help("Code: the request as cURL")
+            .help("Code: the request in Java, Python, JS, Go, C#, Swift… or as cURL")
         }
+        .sheet(isPresented: $showCode) { CodeSnippetSheet(tab: tab) }
         .sheet(isPresented: $showImport) {
             VStack(alignment: .leading, spacing: 10) {
                 Text("Paste curl").font(.headline)
@@ -107,11 +109,15 @@ struct URLBar: View {
 // MARK: - Section bar (Params · Authorization · Headers · Body · Scripts · Settings)
 
 struct SectionBar: View {
+    @EnvironmentObject var app: AppModel
     @Binding var tab: RequestTab
+    /// Request tabs show Docs; flow steps don't.
+    var docs = false
+    @ObservedObject private var flags = FeatureFlags.shared
 
     var body: some View {
         HStack(spacing: 2) {
-            ForEach(EditorTab.allCases) { t in
+            ForEach(EditorTab.allCases.filter { ($0 != .docs || (docs && flags.on(.docs))) && ($0 != .scripts || flags.on(.scripts)) }) { t in
                 Button { tab.editor = t } label: {
                     HStack(spacing: 4) {
                         Text(t.rawValue)
@@ -173,6 +179,7 @@ struct SectionBar: View {
         case .body: return tab.request.body.mode != .none
         case .auth: return tab.request.auth.type != .none
         case .scripts: return used(tab.scripts.pre) || used(tab.scripts.post)
+        case .docs: return tab.source.map { used(app.requestDescription($0.requestId) ?? "") } ?? false
         default: return false
         }
     }
@@ -346,15 +353,25 @@ func pickFile() -> String? {
 
 struct AuthSection: View {
     @Binding var auth: RequestAuth
+    @ObservedObject private var flags = FeatureFlags.shared
 
     var body: some View {
+        // Scrolls: OAuth 2.0 is taller than the request pane once a response takes half the window.
+        ScrollView(.vertical) { form }.scrollBounceBehavior(.basedOnSize)
+    }
+
+    private var form: some View {
         HStack(alignment: .top, spacing: 20) {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Auth Type").font(.caption).foregroundStyle(.secondary)
                 Picker("", selection: $auth.type) {
-                    ForEach(AuthType.allCases, id: \.self) { Text($0.title).tag($0) }
+                    // Switched-off types are hidden, except the one this request already uses (it shows a note below).
+                    ForEach(AuthType.allCases.filter { t in t == auth.type || Feature.forAuth(t).map { flags.on($0) } ?? true }, id: \.self) { Text($0.title).tag($0) }
                 }
                 .labelsHidden().frame(width: 170)
+                if let why = Feature.authRefusal(auth.type) {
+                    Text(why).font(.caption).foregroundStyle(Brand.amber).frame(width: 170, alignment: .leading)
+                }
                 Text("Values can use variables: {{token}}").font(.caption).foregroundStyle(.secondary)
                     .frame(width: 170, alignment: .leading)
             }
@@ -379,6 +396,23 @@ struct AuthSection: View {
                         }
                         .labelsHidden().frame(width: 160)
                     }
+                case .digest:
+                    field("Username", $auth.username)
+                    field("Password", $auth.password)
+                    Text("Postix answers the server's Digest challenge (MD5, SHA-256) by itself.").font(.caption).foregroundStyle(.secondary)
+                case .awsV4:
+                    field("Access Key", $auth.awsAccessKey)
+                    field("Secret Key", $auth.awsSecretKey)
+                    field("Region", $auth.awsRegion)
+                    field("Service", $auth.awsService)
+                    field("Session Token", $auth.awsSessionToken)
+                    Text("Signed on Send (Signature Version 4), after {{variables}} are filled.").font(.caption).foregroundStyle(.secondary)
+                case .oauth2:
+                    OAuth2Fields(auth: $auth)
+                case .jwt:
+                    JWTFields(auth: $auth)
+                case .ntlm:
+                    NTLMFields(auth: $auth)
                 }
             }
             Spacer()
@@ -388,8 +422,120 @@ struct AuthSection: View {
 
     private func field(_ title: String, _ value: Binding<String>) -> some View {
         HStack {
-            Text(title).frame(width: 80, alignment: .leading)
+            Text(title).frame(width: 96, alignment: .leading)
             TextField(title, text: value)
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 12, design: .monospaced))
+        }
+    }
+}
+
+/// OAuth 2.0: how to get the token, and the token Postix holds now.
+struct OAuth2Fields: View {
+    @Binding var auth: RequestAuth
+    @EnvironmentObject var app: AppModel
+    @State private var busy = false
+    @State private var message: (text: String, ok: Bool)?
+    @State private var task: Task<Void, Never>?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            tokenRow
+            Divider().padding(.vertical, 2)
+            HStack {
+                Text("Grant Type").frame(width: 96, alignment: .leading)
+                Picker("", selection: $auth.oauthGrant) {
+                    ForEach(OAuthGrant.allCases, id: \.self) { Text($0.title).tag($0) }
+                }
+                .labelsHidden().frame(width: 220)
+            }
+            if auth.oauthGrant == .authorizationCode {
+                field("Auth URL", $auth.oauthAuthURL, "https://id.example.com/authorize")
+                field("Callback URL", $auth.oauthCallbackURL, OAuth2.defaultCallback)
+            }
+            field("Token URL", $auth.oauthTokenURL, "https://id.example.com/token")
+            field("Client ID", $auth.oauthClientId, "{{clientId}}")
+            field("Client Secret", $auth.oauthClientSecret, auth.oauthGrant == .authorizationCode && auth.oauthPKCE ? "optional with PKCE" : "{{clientSecret}}")
+            if auth.oauthGrant == .password {
+                field("Username", $auth.username, "")
+                field("Password", $auth.password, "")
+            }
+            field("Scope", $auth.oauthScope, "read write")
+            HStack(spacing: 14) {
+                Text("Client Auth").frame(width: 96, alignment: .leading)
+                Picker("", selection: $auth.oauthClientAuthHeader) {
+                    Text("Basic Auth header").tag(true)
+                    Text("In the body").tag(false)
+                }
+                .labelsHidden().frame(width: 170)
+            }
+            field("Header Prefix", $auth.oauthHeaderPrefix, "Bearer")
+            HStack(spacing: 16) {
+                Spacer().frame(width: 96)
+                if auth.oauthGrant == .authorizationCode { Toggle("PKCE", isOn: $auth.oauthPKCE).help("Proof Key for Code Exchange (S256): recommended") }
+                Toggle("Renew by itself on Send", isOn: $auth.oauthAutoRefresh)
+                    .help("With a refresh token, or for client credentials / password: get a fresh token when it's missing or expired")
+            }
+            .toggleStyle(.checkbox)
+            .font(.system(size: 12))
+        }
+        .onChange(of: auth.oauthGrant) { message = nil }   // the last result belongs to the other grant's token
+        .onDisappear { task?.cancel() }
+    }
+
+    @ViewBuilder private var tokenRow: some View {
+        let token = app.oauthToken(auth)
+        HStack(spacing: 10) {
+            Image(systemName: token == nil ? "key" : token!.isExpired(margin: 0) ? "clock.badge.exclamationmark" : "checkmark.seal.fill")
+                .foregroundStyle(token == nil ? Palette.textSecondary : token!.isExpired(margin: 0) ? Brand.amber : Brand.green)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(status(token)).font(.system(size: 12, weight: .medium))
+                if let m = message { Text(m.text).font(.caption).foregroundStyle(m.ok ? Brand.green : Brand.red).lineLimit(2).textSelection(.enabled) }
+                else { Text("Kept apart from the collection, encrypted with the key in your Keychain.").font(.caption).foregroundStyle(.secondary) }
+            }
+            Spacer(minLength: 8)
+            if busy {
+                ProgressView().controlSize(.small)
+                Button("Cancel") { task?.cancel() }
+            } else {
+                if token != nil { Button("Clear") { app.clearOAuthToken(auth); message = nil }.help("Forget the token Postix holds") }
+                Button { getToken() } label: { Label("Get New Access Token", systemImage: "arrow.triangle.2.circlepath") }
+                    .buttonStyle(.borderedProminent).tint(Brand.accent)
+            }
+        }
+    }
+
+    private func status(_ t: OAuthToken?) -> String {
+        guard let t else { return "No token yet" }
+        let tail = "…" + t.accessToken.suffix(6)
+        guard let e = t.expiresAt else { return "Token \(tail)" }
+        let left = e.timeIntervalSinceNow
+        if left <= 0 { return "Token \(tail) expired" + (t.refreshToken != nil && auth.oauthAutoRefresh ? " · renews on Send" : "") }
+        let mins = Int(left / 60)
+        return "Token \(tail) · expires in " + (mins >= 120 ? "\(mins / 60) h" : mins >= 1 ? "\(mins) min" : "\(Int(left)) s")
+    }
+
+    private func getToken() {
+        busy = true; message = nil
+        let a = auth
+        task = Task { @MainActor in
+            do {
+                let t = try await app.getNewAccessToken(a)
+                message = ("Got a new token" + (t.expiresAt.map { " (valid for \(Int($0.timeIntervalSinceNow / 60)) min)" } ?? ""), true)
+            } catch is CancellationError {
+                message = ("Cancelled", false)
+            } catch {
+                message = (error.localizedDescription, false)
+                Log.error("oauth", "Get New Access Token failed: \(error.localizedDescription)")
+            }
+            busy = false
+        }
+    }
+
+    private func field(_ title: String, _ value: Binding<String>, _ placeholder: String) -> some View {
+        HStack {
+            Text(title).frame(width: 96, alignment: .leading)
+            TextField(placeholder, text: value)
                 .textFieldStyle(.roundedBorder)
                 .font(.system(size: 12, design: .monospaced))
         }
@@ -463,6 +609,11 @@ struct BodySection: View {
                     .help(issue != nil ? "Fix the error first (Fix)" : "Format JSON")
             }
             .fixedSize()
+        } else if body_.mode == .raw && body_.language == .xml {
+            Button("Beautify") { if let p = XMLFormat.pretty(body_.raw) { body_.raw = p } }
+                .buttonStyle(.borderless)
+                .disabled(!editable || XMLFormat.pretty(body_.raw) == nil)
+                .help(XMLFormat.pretty(body_.raw) == nil ? "Not well-formed XML" : "Format XML")
         }
     }
 

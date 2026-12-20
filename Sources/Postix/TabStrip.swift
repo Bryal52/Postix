@@ -1,4 +1,5 @@
 import AppKit
+import PostixCore
 import SwiftUI
 
 extension Color {
@@ -41,6 +42,8 @@ struct TabStrip: View {
     @UIState private var confirmCloseGroup: UUID?
     /// Tab whose name is being edited in place (double-click).
     @UIState private var editingTab: UUID?
+    /// "+" open: choose HTTP or gRPC.
+    @UIState private var newTabMenu = false
     @UIState private var editText = ""
     @FocusState private var editFocused: Bool
     /// Tab being dragged, where the mouse is, where it grabbed the tab, and the tab's width.
@@ -122,23 +125,21 @@ struct TabStrip: View {
                         }
                     }
                     .onAppear { proxy.scrollTo(app.selectedId) }
-                    .onChange(of: app.selectedId) { _, id in
-                        withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(id) }
-                    }
+                    .onChange(of: app.selectedId) { _, id in reveal(id, proxy) }
                     .onChange(of: app.tabs.count) { _, _ in
-                        DispatchQueue.main.async { withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(app.selectedId) } }
+                        DispatchQueue.main.async { reveal(app.selectedId, proxy) }
                     }
                 }
-                Button { app.addTab() } label: {
+                Button { if Feature.grpc.isOn { newTabMenu = true } else { app.addTab() } } label: {
                     Image(systemName: "plus").font(.system(size: 13, weight: .medium)).frame(width: 28, height: 28)
                 }
                 .buttonStyle(StripButtonStyle())
                 .focusable(false)
                 .focusEffectDisabled()
-                .keyboardShortcut("t", modifiers: .command)
-                .help("New Tab (⌘T)")
+                .help("New tab: HTTP or gRPC request (⌘T: HTTP)")
+                .popover(isPresented: $newTabMenu, arrowEdge: .bottom) { NewTabMenu { newTabMenu = false }.environmentObject(app) }
                 .background(FrameReporter(id: TabStrip.plusId, report: setFrame))
-                .padding(.leading, 4)
+                .padding(.leading, overflow ? 4 : -4)   // close to the last tab, as in Chrome; clear of the scrolling strip when it overflows
                 .padding(.bottom, 4)
                 .frame(width: plusWidth, alignment: .leading)
                 Spacer(minLength: 0)
@@ -170,6 +171,17 @@ struct TabStrip: View {
                 confirmCloseGroup = nil
             }
         } message: { Text("Unsaved changes in the group's tabs will be lost. History stays.") }
+    }
+
+    /// Scrolls the tab into view smoothly, then once more without animation: an animated scroll may not run
+    /// (a window that isn't on a display, some external monitors), and the selected tab must never stay hidden.
+    private func reveal(_ id: UUID, _ proxy: ScrollViewProxy) {
+        withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(id) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+            guard app.selectedId == id else { return }
+            var t = Transaction(); t.disablesAnimations = true
+            withTransaction(t) { proxy.scrollTo(id) }
+        }
     }
 
     private func setFrame(_ id: UUID, _ f: CGRect) {
@@ -207,7 +219,7 @@ struct TabStrip: View {
             .gesture(DragGesture(minimumDistance: 4, coordinateSpace: .named("strip"))
                 .onChanged { v in dragChanged(tab.id, v) }
                 .onEnded { _ in dragEnded() })
-            .help(app.title(tab))
+            .help((tab.isUnsaved ? "*" : "") + app.title(tab) + (tab.isUnsaved ? " (not saved)" : ""))
             .contextMenu { tabMenu(tab) }
     }
 
@@ -226,7 +238,7 @@ struct TabStrip: View {
                     tabIcon(tab, running: running)
                     if full { tabTitle(tab, selected: selected) }
                     Spacer(minLength: 0)
-                    closeSlot(tab, show: selected || isHovered)
+                    closeSlot(tab, show: selected || isHovered, dot: !full)
                 } else {
                     Spacer(minLength: 0)
                     if selected { closeButton(tab) } else { tabIcon(tab, running: running) }
@@ -284,7 +296,7 @@ struct TabStrip: View {
                 .onExitCommand { editingTab = nil }
                 .onChange(of: editFocused) { _, focused in if !focused { commitRename() } }
         } else {
-            Text(app.title(tab))
+            Text((tab.isUnsaved ? "*" : "") + app.title(tab))
                 .font(.system(size: 12))
                 .foregroundStyle(selected ? .primary : .secondary)
                 .lineLimit(1)
@@ -292,10 +304,10 @@ struct TabStrip: View {
         }
     }
 
-    /// × on the selected or hovered tab; otherwise the unsaved dot (as in Postman). Same size either way.
-    private func closeSlot(_ tab: RequestTab, show: Bool) -> some View {
+    /// × on the selected or hovered tab. Without room for the name (where the "*" goes), the unsaved dot. Same size either way.
+    private func closeSlot(_ tab: RequestTab, show: Bool, dot: Bool) -> some View {
         ZStack {
-            if tab.isDirty && !show { Circle().fill(Brand.accent).frame(width: 7, height: 7) }
+            if dot && tab.isUnsaved && !show { Circle().fill(Brand.accent).frame(width: 7, height: 7) }
             closeButton(tab).opacity(show ? 1 : 0).allowsHitTesting(show)
         }
         .frame(width: 16, height: 16)
@@ -415,7 +427,8 @@ struct TabStrip: View {
             case .collection(let c): app.rename(c, to: n)
             case .folder(let f): app.rename(f, to: n)
             case .flow(let f): app.renameFlow(f, to: n)
-            case .globals, .runner: break
+            case .example(let e): app.rename(e, to: n)
+            case .globals, .runner, .mock: break
             }
         }
     }
@@ -541,7 +554,7 @@ struct StripButtonStyle: ButtonStyle {
 /// Chrome-style loading ring shown on a tab while its requests are running.
 struct LoadingRing: View {
     var body: some View {
-        TimelineView(.animation) { ctx in
+        TimelineView(.animation(minimumInterval: 1.0 / 30)) { ctx in   // 30 fps is smooth for a spinner, half the work of 60–120
             let angle = ctx.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1) * 360
             Circle()
                 .trim(from: 0, to: 0.7)

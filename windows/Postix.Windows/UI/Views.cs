@@ -14,6 +14,11 @@ public sealed class ResponseView : Grid
     readonly Tab t;
     public TextBlock? Arrival { get; private set; }
     public TextBlock? Duration { get; private set; }
+    /// Request tabs: the "…" menu offers these (set by the request view).
+    public Action? SaveExample { get; set; }
+    public Action? Compare { get; set; }
+    public Button? MenuButton { get; private set; }
+    public VisualizerPane? Visualize { get; private set; }
 
     public ResponseView(AppState state, Tab tab) { s = state; t = tab; }
 
@@ -28,8 +33,11 @@ public sealed class ResponseView : Grid
             return;
         }
         RowDefinitions = new RowDefinitions("Auto,*");
-        var header = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto"), Margin = new Thickness(10, 4, 10, 0) };
-        var names = new[] { "Body", "Headers", "Cookies", "Tests", "Console" };
+        var header = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto,Auto"), Margin = new Thickness(10, 4, 10, 0) };
+        // Visualize only when the last run set a visualizer (pm.visualizer.set), as in Postman
+        var showVis = ex.Visualization != null && Feature.IsOn(Feature.Visualizer);
+        var names = showVis ? new[] { "Body", "Headers", "Cookies", "Tests", "Console", "Visualize" } : new[] { "Body", "Headers", "Cookies", "Tests", "Console" };
+        if (t.ResponseSection == "Visualize" && !showVis) t.ResponseSection = "Body";
         string? Badge(string n) => n switch
         {
             "Headers" => ex.Response?.Headers.Count is int c and > 0 ? c.ToString() : null,
@@ -45,11 +53,41 @@ public sealed class ResponseView : Grid
         var copy = Kit.CopyButton("Copy", () => CopyText(ex));
         Grid.SetColumn(copy, 2);
         header.Children.Add(copy);
+        MenuButton = null;
+        if (ex.Response != null && ((SaveExample != null && Feature.IsOn(Feature.Examples)) || (Compare != null && Feature.IsOn(Feature.Compare))))
+        {
+            var more = Kit.Button(null, Icons.Dots, "ghost", "More: save as example, compare");
+            more.Name = "responseMenu";
+            more.Click += (_, _) => Menu().ShowAt(more);
+            MenuButton = more;
+            Grid.SetColumn(more, 3);
+            header.Children.Add(more);
+        }
         var headerHost = new Border { Child = header, BorderThickness = new Thickness(0, 0, 0, 1) }.Res(Border.BorderBrushProperty, "Border");
         Children.Add(headerHost);
         var content = Content(ex);
         Grid.SetRow(content, 1);
         Children.Add(content);
+    }
+
+    /// "Save as Example…" (with the reason when it can't) and "Compare with…".
+    public MenuFlyout Menu()
+    {
+        var m = new MenuFlyout();
+        if (SaveExample != null && Feature.IsOn(Feature.Examples))
+        {
+            var blocker = s.ExampleBlocker(t);
+            var save = new MenuItem { Header = blocker == null ? "Save as Example…" : $"Save as Example… ({blocker.ToLowerInvariant()})", IsEnabled = blocker == null };
+            save.Click += (_, _) => SaveExample();
+            m.Items.Add(save);
+        }
+        if (Compare != null && Feature.IsOn(Feature.Compare))
+        {
+            var cmp = new MenuItem { Header = "Compare with…" };
+            cmp.Click += (_, _) => Compare();
+            m.Items.Add(cmp);
+        }
+        return m;
     }
 
     static Control Placeholder(string text)
@@ -77,6 +115,7 @@ public sealed class ResponseView : Grid
             row.Children.Add(new TextBlock { Text = Size(r.Body.Length), FontSize = 12, VerticalAlignment = VerticalAlignment.Center }.Res(TextBlock.ForegroundProperty, "TextSecondary"));
         }
         else if (ex.Skipped) row.Children.Add(Kit.Pill("Skipped", Kit.Brush("TextSecondary")));
+        else if (NetworkMode.IsOfflineBlock(ex.Error)) row.Children.Add(Kit.Pill("Offline", Kit.Brush("Amber")));
         else row.Children.Add(Kit.Pill("Error", Kit.Brush("Red")));
         return row;
     }
@@ -94,6 +133,7 @@ public sealed class ResponseView : Grid
         var type = r.Header("Content-Type") ?? "";
         var trimmed = text.TrimStart();
         if (type.Contains("json") || trimmed.StartsWith('{') || trimmed.StartsWith('[')) return JsonFormat.Pretty(text);
+        if ((type.Contains("xml") || (type.Length == 0 || type.Contains("text/plain")) && trimmed.StartsWith('<')) && text.Length < 8_000_000) return XmlFormat.Pretty(text) ?? text;
         return text;
     }
 
@@ -109,6 +149,8 @@ public sealed class ResponseView : Grid
     Control Content(Execution ex)
     {
         var pad = new Thickness(16, 10, 16, 12);
+        if (ex.Response == null && NetworkMode.IsOfflineBlock(ex.Error))
+            return OfflinePanel.Build(ex.Error!, () => { NetworkModeController.Shared.SetOnline(true); _ = s.Send(t); });
         if (ex.Response == null && t.ResponseSection is "Body" or "Headers" or "Cookies")
         {
             var p = new StackPanel { Spacing = 6, Margin = pad };
@@ -147,6 +189,9 @@ public sealed class ResponseView : Grid
                 }
                 return new ScrollViewer { Content = list };
             }
+            case "Visualize" when ex.Visualization is { } v:
+                Visualize = new VisualizerPane(v);
+                return Visualize;
             case "Console":
             {
                 var text = ex.Logs.Count == 0 ? "Nothing logged. console.log(…) in scripts writes here." : string.Join("\n", ex.Logs);
@@ -166,9 +211,8 @@ public sealed class ResponseView : Grid
                 g.Children.Add(bar);
                 var text = BodyText(r, t.Pretty);
                 var isJson = t.Pretty && text.TrimStart() is var tr && (tr.StartsWith('{') || tr.StartsWith('['));
-                var view = Kit.Highlighted(text.Length > 2_000_000 ? text[..2_000_000] + "\n… (cut: the response is too big to show whole; Copy takes all of it)" : text, isJson);
-                view.Margin = pad;
-                var scroll = new ScrollViewer { Content = view, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
+                // Big bodies: only the lines on screen are laid out (CodeView); small ones stay one selectable block
+                var scroll = CodeView.For(text.Length > 20_000_000 ? text[..20_000_000] + "\n… (cut: the response is too big to show whole; Copy takes all of it)" : text, isJson, pad);
                 Grid.SetRow(scroll, 1);
                 g.Children.Add(scroll);
                 return g;
@@ -242,12 +286,32 @@ public sealed class EnvironmentView : DockPanel
             Grid.SetColumn(tb, col); header.Children.Add(tb);
         }
         list.Children.Add(header);
-        foreach (var v in rows) list.Children.Add(Row(v));
-        list.Children.Add(Row(null));
+        // Big environments create only the rows on screen
+        if (rows.Count > KvTable.VirtualizeAbove)
+        {
+            items = new Avalonia.Collections.AvaloniaList<EnvSlot>(rows.Select(r => new EnvSlot { V = r })) { new EnvSlot() };
+            list.Children.Add(new ItemsControl
+            {
+                ItemsSource = items,
+                ItemsPanel = new Avalonia.Controls.Templates.FuncTemplate<Panel?>(() => new VirtualizingStackPanel()),
+                ItemTemplate = new Avalonia.Controls.Templates.FuncDataTemplate<EnvSlot>((slot, _) => Row(slot), supportsRecycling: false),
+            });
+        }
+        else
+        {
+            items = null;
+            foreach (var v in rows) list.Children.Add(Row(new EnvSlot { V = v }));
+            list.Children.Add(Row(new EnvSlot()));
+        }
     }
 
-    Control Row(EnvVariable? v)
+    /// One row: null until the "Add new variable" row gets typed into.
+    sealed class EnvSlot { public EnvVariable? V; }
+    Avalonia.Collections.AvaloniaList<EnvSlot>? items;
+
+    Control Row(EnvSlot slot)
     {
+        var v = slot.V;
         var border = new Border { BorderThickness = new Thickness(0, 1, 0, 0) }.Res(Border.BorderBrushProperty, "Border");
         var g = RowGrid();
         var on = new CheckBox { IsChecked = v?.Enabled ?? true, IsVisible = v != null, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(6, 0, 0, 0) };
@@ -268,12 +332,13 @@ public sealed class EnvironmentView : DockPanel
             if (row != null) return;
             row = new EnvVariable();
             rows.Add(row);
+            slot.V = row;
             on.IsVisible = type.IsVisible = del.IsVisible = true; key.Watermark = "";
-            list.Children.Add(Row(null));
+            if (items != null) items.Add(new EnvSlot()); else list.Children.Add(Row(new EnvSlot()));
         }
-        key.TextChanged += (_, _) => { if (row == null && string.IsNullOrEmpty(key.Text)) return; Ensure(); row!.Key = key.Text ?? ""; Changed(); };
-        value.TextChanged += (_, _) => { if (row == null && string.IsNullOrEmpty(value.Text)) return; Ensure(); row!.Value = value.Text ?? ""; Changed(); };
-        on.IsCheckedChanged += (_, _) => { if (row == null) return; row.Enabled = on.IsChecked == true; Changed(); };
+        key.TextChanged += (_, _) => { if (row == null ? string.IsNullOrEmpty(key.Text) : row.Key == (key.Text ?? "")) return; Ensure(); row!.Key = key.Text ?? ""; Changed(); };
+        value.TextChanged += (_, _) => { if (row == null ? string.IsNullOrEmpty(value.Text) : row.Value == (value.Text ?? "")) return; Ensure(); row!.Value = value.Text ?? ""; Changed(); };
+        on.IsCheckedChanged += (_, _) => { if (row == null || row.Enabled == (on.IsChecked == true)) return; row.Enabled = on.IsChecked == true; Changed(); };
         type.SelectionChanged += (_, _) =>
         {
             if (row == null || type.SelectedIndex < 0 || (int)row.Type == type.SelectedIndex) return;
@@ -307,6 +372,7 @@ public sealed class CollectionView : DockPanel
         content.Children.Add(Kit.Text("Variables", 13, FontWeight.SemiBold));
         content.Children.Add(new TextBlock { Text = "Collection variables are used when the active environment doesn't have the name.", FontSize = 12.5 }.Res(TextBlock.ForegroundProperty, "TextSecondary"));
         content.Children.Add(new KvTable(c.Variables, () => s.WorkspaceEdited(redraw: false), keyHint: "Variable"));
+        content.Children.Add(DocsUi.CollectionSection(() => TopLevel.GetTopLevel(this) as Window, s, c));
         foreach (var (label, pre) in new[] { ("Pre-request script (runs before every request in the collection)", true), ("Post-response script (runs after every request)", false) })
         {
             content.Children.Add(Kit.Text(label, 13, FontWeight.SemiBold));
@@ -327,6 +393,12 @@ public sealed class RunnerView : DockPanel
     readonly StackPanel results = new() { Spacing = 1 };
     readonly TextBlock summary = new() { FontSize = 13, VerticalAlignment = VerticalAlignment.Center };
     CancellationTokenSource? running;
+    /// The data file (CSV / JSON): one row per iteration.
+    public RunData? Data { get; private set; }
+    readonly TextBlock dataName = new() { FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center, MaxWidth = 260, TextTrimming = TextTrimming.CharacterEllipsis };
+    readonly StackPanel dataPreview = new() { Spacing = 0 };
+    NumericUpDown? iterationsBox;
+    Button? clearData;
 
     public RunnerView(AppState state, RequestCollection collection)
     {
@@ -341,11 +413,32 @@ public sealed class RunnerView : DockPanel
         var delay = new NumericUpDown { Value = 0, Minimum = 0, Maximum = 60000, Increment = 100, FormatString = "0", Width = 130 };
         var go = new Button { Content = "Run", MinWidth = 90 };
         go.Classes.Add("primary");
+        iterationsBox = iterations;
         controls.Children.Add(Kit.Text("Iterations", 13)); controls.Children.Add(iterations);
         controls.Children.Add(Kit.Text("Delay, ms", 13)); controls.Children.Add(delay);
         controls.Children.Add(go);
         controls.Children.Add(summary);
         head.Children.Add(controls);
+        // Data: a CSV or JSON file, one row per iteration (pm.iterationData, {{column}})
+        var dataRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
+        var pick = Kit.Button("Select File…", Icons.File, null, "CSV or JSON array of objects: one row per iteration");
+        pick.Name = "runnerDataPick";
+        pick.Click += async (_, _) =>
+        {
+            if (TopLevel.GetTopLevel(this) is not { } top) return;
+            var files = await top.StorageProvider.OpenFilePickerAsync(new Avalonia.Platform.Storage.FilePickerOpenOptions
+            {
+                AllowMultiple = false, Title = "Data file for the run",
+                FileTypeFilter = [new("CSV or JSON") { Patterns = ["*.csv", "*.json"] }],
+            });
+            if (files.Count > 0 && Avalonia.Platform.Storage.StorageProviderExtensions.TryGetLocalPath(files[0]) is { } path) LoadData(path);
+        };
+        clearData = Kit.Button("Clear", null, "ghost", "Run without a data file", () => { Data = null; ShowData(); });
+        dataRow.Children.Add(Kit.Text("Data", 13)); dataRow.Children.Add(pick); dataRow.Children.Add(dataName); dataRow.Children.Add(clearData);
+        dataRow.IsVisible = dataPreview.IsVisible = Feature.IsOn(Feature.RunnerData);   // Settings → Features
+        head.Children.Add(dataRow);
+        head.Children.Add(dataPreview);
+        ShowData();
         DockPanel.SetDock(head, Dock.Top);
         Children.Add(head);
         var card = Kit.Card(results);
@@ -372,7 +465,7 @@ public sealed class RunnerView : DockPanel
                 summary.Text = $"{run.Rows.Count} done · tests {passed} passed, {failed} failed · {errors} errors";
             });
             Log.Info("runner", $"Run: {requests.Count} requests × {iterations.Value}, delay {delay.Value} ms");
-            try { await run.Run(s.Workspace, c, requests, (int)(iterations.Value ?? 1), (int)(delay.Value ?? 0), store, running.Token); }
+            try { await run.Run(s.Workspace, c, requests, (int)(iterations.Value ?? 1), (int)(delay.Value ?? 0), store, running.Token, Data); }
             catch (Exception e) { summary.Text = "Stopped: " + e.Message; }
             if (env != null) RequestEnvironment.Update(env.Values, store.All(VarScope.environment));
             RequestEnvironment.Update(s.Workspace.Globals, store.All(VarScope.globals));
@@ -383,6 +476,56 @@ public sealed class RunnerView : DockPanel
         };
     }
 
+    /// Reads a data file; iterations become its row count. Errors are shown in place of the preview.
+    public void LoadData(string path)
+    {
+        try
+        {
+            Data = RunData.Load(path);
+            if (iterationsBox != null && Data.Rows.Count > 0) iterationsBox.Value = Data.Rows.Count;
+            Log.Info("runner", $"Data file: {Data.Rows.Count} rows, {Data.Columns.Count} columns");
+            ShowData();
+        }
+        catch (Exception e)
+        {
+            Data = null; ShowData();
+            dataPreview.Children.Add(new TextBlock { Text = e.Message, FontSize = 12, Foreground = Kit.Brush("Red"), TextWrapping = TextWrapping.Wrap });
+        }
+    }
+
+    void ShowData()
+    {
+        dataPreview.Children.Clear();
+        dataName.Text = Data == null ? "No file: every iteration runs without data" : $"{Data.Name} · {Data.Rows.Count} row(s)";
+        dataName.Foreground = Kit.Brush(Data == null ? "TextTertiary" : "Text");
+        if (clearData != null) clearData.IsVisible = Data != null;
+        if (Data == null || Data.Columns.Count == 0) return;
+        var cols = Data.Columns.Take(6).ToList();
+        var grid = new Grid { ColumnDefinitions = new ColumnDefinitions(string.Join(",", Enumerable.Repeat("Auto", cols.Count + 1))) };
+        void Cell(string text, int row, int col, bool head)
+        {
+            var t = new TextBlock { Text = text, FontSize = 11.5, FontWeight = head ? FontWeight.SemiBold : FontWeight.Normal, Margin = new Thickness(0, 2, 16, 2), MaxWidth = 180, TextTrimming = TextTrimming.CharacterEllipsis };
+            t.Res(TextBlock.ForegroundProperty, head ? "TextSecondary" : "Text");
+            Grid.SetRow(t, row); Grid.SetColumn(t, col);
+            grid.Children.Add(t);
+        }
+        var shown = Math.Min(3, Data.Rows.Count);
+        for (int i = 0; i <= shown; i++) grid.RowDefinitions.Add(new RowDefinition(GridLength.Auto));
+        Cell("#", 0, 0, true);
+        for (int j = 0; j < cols.Count; j++) Cell(cols[j], 0, j + 1, true);
+        for (int i = 0; i < shown; i++)
+        {
+            var text = RunData.Text(Data.Rows[i]);
+            Cell((i + 1).ToString(), i + 1, 0, false);
+            for (int j = 0; j < cols.Count; j++) Cell(text.GetValueOrDefault(cols[j], ""), i + 1, j + 1, false);
+        }
+        var card = Kit.Card(grid, 10);
+        card.Name = "runnerDataPreview";
+        card.HorizontalAlignment = HorizontalAlignment.Left;
+        dataPreview.Children.Add(card);
+        if (Data.Rows.Count > shown) dataPreview.Children.Add(new TextBlock { Text = $"… and {Data.Rows.Count - shown} more", FontSize = 11.5, Margin = new Thickness(2, 4, 0, 0) }.Res(TextBlock.ForegroundProperty, "TextTertiary"));
+    }
+
     static Control ResultRow(CollectionRun.Row r)
     {
         var ex = r.Execution;
@@ -390,8 +533,13 @@ public sealed class RunnerView : DockPanel
         g.Children.Add(new TextBlock { Text = "#" + (r.Iteration + 1), FontSize = 11.5 }.Res(TextBlock.ForegroundProperty, "TextTertiary"));
         var m = new TextBlock { Text = r.Method.ToUpperInvariant(), FontSize = 10.5, FontWeight = FontWeight.Bold, Foreground = Kit.MethodBrush(r.Method), VerticalAlignment = VerticalAlignment.Center };
         Grid.SetColumn(m, 1); g.Children.Add(m);
-        var n = Kit.Text(r.Name, 13); Grid.SetColumn(n, 2); g.Children.Add(n);
-        var status = Kit.Pill(ex.Response?.Status.ToString() ?? (ex.Skipped ? "Skipped" : "Error"), Kit.StatusBrush(ex.Response?.Status), 10.5);
+        var n = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, VerticalAlignment = VerticalAlignment.Center };
+        n.Children.Add(Kit.Text(r.Name, 13));
+        if (r.Data != null) n.Children.Add(new TextBlock { Text = r.Data, FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis, MaxWidth = 280 }.Res(TextBlock.ForegroundProperty, "TextTertiary"));
+        Grid.SetColumn(n, 2); g.Children.Add(n);
+        var offline = ex.Response == null && NetworkMode.IsOfflineBlock(ex.Error);
+        var status = Kit.Pill(ex.Response?.Status.ToString() ?? (ex.Skipped ? "Skipped" : offline ? "Offline" : "Error"),
+            offline ? Kit.Brush("Amber") : Kit.StatusBrush(ex.Response?.Status), 10.5);
         status.Margin = new Thickness(8, 0); Grid.SetColumn(status, 3); g.Children.Add(status);
         if (ex.Response is { } res)
         {
