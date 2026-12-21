@@ -335,6 +335,21 @@ public static class Http
         }
     }
 
+    /// The server ended the TLS session during or right after the handshake (an alert, a reset) — not a failed check
+    /// of the server's own certificate, which has its own message.
+    static bool DroppedHandshake(Exception e)
+    {
+        for (Exception? x = e; x != null; x = x.InnerException)
+        {
+            if (x is System.Security.Authentication.AuthenticationException a && a.Message.Contains("remote certificate", StringComparison.OrdinalIgnoreCase)) return false;
+            var m = x.Message;
+            if (m.Contains("decryption operation failed", StringComparison.OrdinalIgnoreCase) || m.Contains("forcibly closed", StringComparison.OrdinalIgnoreCase)
+                || m.Contains("connection was closed", StringComparison.OrdinalIgnoreCase) || m.Contains("handshake", StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
     /// What went wrong, in words that say what to do: offline, no such host, nothing listening.
     public static string Explain(HttpRequestException e, Uri url)
     {
@@ -355,6 +370,10 @@ public static class Http
             bool asked; lock (CertificateAsked) asked = CertificateAsked.Contains(url.Host);
             if (asked && Net?.Certificate(url.Host, url.Port) == null)
                 return $"{target} asks for a client certificate. Add one for this host in Settings → Certificates & Proxy.";
+            // Not every server lists the certificates it accepts, so the ask may go unnoticed: a handshake the server
+            // broke off (not a problem with the server's own certificate) most often means it wanted one.
+            if (Net?.Certificate(url.Host, url.Port) == null && DroppedHandshake(e))
+                return $"The TLS connection to {target} was closed by the server. If it wants a client certificate, add one for this host in Settings → Certificates & Proxy.";
         }
         switch (socket?.SocketErrorCode)
         {

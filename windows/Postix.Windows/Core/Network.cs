@@ -233,7 +233,9 @@ public sealed class NetworkConfig
         catch { throw new CertificateException($"Client certificate for {host}: can't read {path}. Check the path in Settings → Certificates & Proxy."); }
         if (!LooksLikePkcs12(data)) throw new CertificateException($"Client certificate {path} is not a .pfx / .p12 file (PKCS#12).");
         X509Certificate2 c;
-        try { c = X509CertificateLoader.LoadPkcs12(data, passphrase, OperatingSystem.IsWindows() ? X509KeyStorageFlags.EphemeralKeySet : X509KeyStorageFlags.DefaultKeySet); }
+        // Windows (Schannel) can't sign a TLS client login with an ephemeral key: the key goes to the user's key store,
+        // without PersistKeySet, so it is removed again when the certificate is released.
+        try { c = X509CertificateLoader.LoadPkcs12(data, passphrase, OperatingSystem.IsWindows() ? X509KeyStorageFlags.UserKeySet : X509KeyStorageFlags.DefaultKeySet); }
         catch (CryptographicException) { throw new CertificateException($"Client certificate for {host}: wrong password. Fix it in Settings → Certificates & Proxy."); }
         if (!c.HasPrivateKey) throw new CertificateException($"Client certificate {path} has no private key in it.");
         return c;
