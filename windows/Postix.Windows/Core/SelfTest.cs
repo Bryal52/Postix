@@ -7,10 +7,11 @@ namespace Postix.Core;
 public static partial class SelfTest
 {
     static int failures;
+    static readonly List<string> failed = new();
     static void Check(bool ok, string what)
     {
         Console.WriteLine(ok ? $"✓ {what}" : $"✗ {what}");
-        if (!ok) failures++;
+        if (!ok) { failures++; lock (failed) failed.Add(what); }
     }
 
     public static async Task<int> Run()
@@ -35,6 +36,7 @@ public static partial class SelfTest
         await FeatureTests(b);
 
         server.Stop();
+        foreach (var f in failed) Console.WriteLine("FAILED: " + f);   // plain ASCII marker, readable in any CI log
         Console.WriteLine(failures == 0 ? "selftest: OK" : $"selftest: {failures} failed");
         return failures == 0 ? 0 : 1;
     }

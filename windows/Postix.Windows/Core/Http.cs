@@ -348,7 +348,9 @@ public static class Http
                 || e.HttpRequestError == HttpRequestError.ProxyTunnelError)
                 return $"Could not reach the proxy {proxy}, or it refused the connection. Is it running? Change it in Settings → Certificates & Proxy.";
         }
-        if (url.Scheme == Uri.UriSchemeHttps && e.HttpRequestError == HttpRequestError.SecureConnectionError)
+        // The server asked for a client certificate we don't have, then dropped the connection. Windows reports that as
+        // a reset ("forcibly closed") rather than a TLS error, so any failure after the ask counts.
+        if (url.Scheme == Uri.UriSchemeHttps)
         {
             bool asked; lock (CertificateAsked) asked = CertificateAsked.Contains(url.Host);
             if (asked && Net?.Certificate(url.Host, url.Port) == null)

@@ -47,14 +47,14 @@ jobs:
         shell: pwsh
         run: |
           $p = Start-Process dist/win/Postix.exe -ArgumentList "--selftest" -NoNewWindow -Wait -PassThru -RedirectStandardOutput selftest.txt
-          Get-Content selftest.txt
+          Get-Content -Encoding UTF8 selftest.txt
           if ($p.ExitCode -ne 0) { exit 1 }
 
       - name: Window check (headless, with screenshots)
         shell: pwsh
         run: |
           $p = Start-Process dist/win/Postix.exe -ArgumentList "--ui-check","ui-check" -NoNewWindow -Wait -PassThru -RedirectStandardOutput uicheck.txt
-          Get-Content uicheck.txt
+          Get-Content -Encoding UTF8 uicheck.txt
           if ($p.ExitCode -ne 0) { exit 1 }
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
