@@ -508,6 +508,7 @@ enum Tests {
         networkModeTests()
         grpcTests()
         saveCacheTests()
+        securityReview12Tests()
         featureFlagTests()
         encryptionTests()
         featureTests()
@@ -516,6 +517,7 @@ enum Tests {
         exampleTests()
         authMoreTests()
         docsTests()
+        curlLinkTests()
         print(failures == 0 ? "selftest: OK" : "selftest: \(failures) failure(s)")
         return failures == 0 ? 0 : 1
     }

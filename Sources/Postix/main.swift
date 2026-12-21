@@ -44,7 +44,10 @@ struct PostixApp: App {
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
                     model.cancelAll(); model.saveNow()
                 }
+                // postix://curl?c=… from Snifix "Open in Postix": a new tab, not sent
+                .onOpenURL { model.open(url: $0) }
         }
+        .handlesExternalEvents(matching: ["*"])
         .defaultSize(width: 1280, height: 820)
         // No title bar band: the content runs to the top, the traffic lights sit over the rail.
         .windowStyle(.hiddenTitleBar)

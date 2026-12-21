@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import PostixCore
 
 /// Tabs and tab groups (Chrome-style), carried over from Curlix.
 extension AppModel {
@@ -6,6 +8,32 @@ extension AppModel {
         let t = RequestTab()
         tabs.append(t)
         selectedId = t.id
+    }
+
+    /// A new tab filled from a curl command, as if it were pasted into the URL; false when it doesn't parse.
+    @discardableResult
+    func addTab(curl: String) -> Bool {
+        guard let spec = try? RequestSpec(pastedCurl: curl) else { return false }
+        var t = RequestTab()
+        t.spec = spec
+        t.editor = spec.body.mode != .none ? .body : (spec.params.isEmpty ? .headers : .params)
+        tabs.append(t)
+        selectedId = t.id
+        return true
+    }
+
+    /// `postix://curl?c=…` from another app (Snifix "Open in Postix"): opens the request in a new tab, never sends it.
+    func open(url: URL) {
+        guard let curl = CurlLink.curl(from: url) else {
+            Log.info("link", "ignored \(url.scheme ?? "?")://\(url.host ?? "")")
+            return
+        }
+        if addTab(curl: curl) {
+            Log.info("link", "opened a request from another app in a new tab")
+        } else {
+            Log.error("link", "could not parse the curl command from the link")
+        }
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     /// A new tab right after `id`, in the same group.
