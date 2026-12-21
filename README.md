@@ -1,6 +1,6 @@
 # Postix — a Postman-like app for macOS and Windows
 
-## Features (1.2.0)
+## Features (1.3.0)
 
 Mac and Windows have the same features unless noted.
 
@@ -24,6 +24,7 @@ Mac and Windows have the same features unless noted.
 - **Collection Runner** with **data files** (CSV or JSON): one iteration per row, `{{column}}` and `pm.iterationData`.
 - **Documentation**: right-click a collection → Export Documentation (HTML) — one offline page with search, code samples and examples; secrets never included. Requests have a Docs tab (Markdown).
 - Import: Postman v2.1 collections and environments, curl, OpenAPI 3 / Swagger 2 (JSON or YAML), Insomnia, HAR.
+- Open from Snifix: a `postix://curl?c=…` link (Snifix → Open in Postix) opens the request in a new tab on the Mac; it is never sent until you press Send.
 - Cookie jar kept between requests.
 
 **Network and privacy**
