@@ -119,6 +119,9 @@ public sealed class GrpcCall : IDisposable
 
     static GrpcCall() => AppContext.SetSwitch("System.Net.Http.SocketsHttpHandler.Http2UnencryptedSupport", true);
 
+    public const uint MaxMessage = 64u << 20;
+    public const long MaxTotal = 256L << 20;
+
     /// `path` is "package.Service/Method".
     public GrpcCall(GrpcTarget target, string path, IEnumerable<(string, string)> metadata, double? timeout, X509Certificate2? identity = null)
     {
@@ -132,7 +135,8 @@ public sealed class GrpcCall : IDisposable
     /// Starts the request; updates come through OnUpdate (on a pool thread).
     public void Start()
     {
-        var handler = new SocketsHttpHandler { UseProxy = false, AllowAutoRedirect = false, EnableMultipleHttp2Connections = false };
+        // Header/trailer blocks are capped (64 KB) so a server can't flood them.
+        var handler = new SocketsHttpHandler { UseProxy = false, AllowAutoRedirect = false, EnableMultipleHttp2Connections = false, MaxResponseHeadersLength = 64 };
         if (target.Tls)
         {
             handler.SslOptions = new SslClientAuthenticationOptions
@@ -222,10 +226,23 @@ public sealed class GrpcCall : IDisposable
         {
             await using var stream = await resp.Content.ReadAsStreamAsync(cts.Token);
             var head = new byte[5];
+            long received = 0;
             while (true)
             {
                 if (!await ReadExactly(stream, head, cts.Token)) break;
-                var n = head[1] << 24 | head[2] << 16 | head[3] << 8 | head[4];
+                var n = (uint)(head[1] << 24 | head[2] << 16 | head[3] << 8 | head[4]);
+                // Limits against a server that floods: one message, and everything in one call.
+                if (n > MaxMessage)
+                {
+                    Finish(new Finished(8, $"The server announced a {n >> 20} MB message; Postix reads up to {MaxMessage >> 20} MB", new(), false));
+                    cts.Cancel(); return;
+                }
+                received += 5 + n;
+                if (received > MaxTotal)
+                {
+                    Finish(new Finished(8, $"The server sent more than {MaxTotal >> 20} MB in this call, stopped", new(), false));
+                    cts.Cancel(); return;
+                }
                 var msg = new byte[n];
                 if (n > 0 && !await ReadExactly(stream, msg, cts.Token)) { Finish(new Finished(13, "The server ended a message in the middle", new(), false)); return; }
                 if (head[0] != 0) { Finish(new Finished(13, "The server sent a compressed message, which Postix can't read yet", new(), false)); return; }

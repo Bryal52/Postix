@@ -251,6 +251,8 @@ struct OpenAPIImport {
     }
 
     static let methods = ["get", "post", "put", "patch", "delete", "head", "options"]
+    final class Budget { var left = 0 }
+    let budget = Budget()
 
     mutating func addVar(_ name: String, _ value: String) {
         if variables[name] == nil { variableOrder.append(name); variables[name] = value }
@@ -276,7 +278,11 @@ struct OpenAPIImport {
 
     /// A sample value for a schema: its example, default or enum, else made from its type.
     func sample(_ schemaAny: Any?, depth: Int = 0) -> Any {
-        guard depth < 8, let s = deref(schemaAny) else { return NSNull() }
+        // Each sample may visit 20 000 schema nodes at most: aliases or $refs that fan out ("billion laughs")
+        // would otherwise make millions.
+        if depth == 0 { budget.left = 20_000 }
+        budget.left -= 1
+        guard budget.left > 0, depth < 8, let s = deref(schemaAny) else { return NSNull() }
         if let e = s["example"] { return e }
         if let e = s["default"] { return e }
         if let e = (s["enum"] as? [Any])?.first { return e }

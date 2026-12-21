@@ -112,6 +112,15 @@ public sealed class CookieJar
         });
     }
 
+    /// A domain cookies must not be set for: one label ("com"), or a common public second level ("co.uk", "com.uz").
+    public static bool PublicSuffixLike(string domain)
+    {
+        var labels = domain.ToLowerInvariant().Split('.', StringSplitOptions.RemoveEmptyEntries);
+        if (labels.Length <= 1) return true;
+        string[] second = ["co", "com", "net", "org", "gov", "edu", "ac", "or", "ne", "go", "mil", "int", "biz", "info", "nom", "ltd", "plc", "me", "sch"];
+        return labels.Length == 2 && second.Contains(labels[0]);
+    }
+
     /// One Set-Cookie value (RFC 6265): name=value; Domain; Path; Expires; Max-Age; Secure; HttpOnly. Null when refused.
     public static StoredCookie? Parse(string header, Uri url, DateTimeOffset now)
     {
@@ -137,6 +146,9 @@ public sealed class CookieJar
                     if (d.Length == 0) break;
                     var host = url.Host.ToLowerInvariant();
                     if (host != d && !host.EndsWith("." + d, StringComparison.Ordinal)) return null;   // not this site's
+                    // No "supercookies": a top-level or public second-level domain (com, uz, co.uk…) would follow
+                    // the user to every API under it.
+                    if (PublicSuffixLike(d)) return null;
                     c.Domain = d; c.HostOnly = false;
                     break;
                 case "path": if (val.StartsWith('/')) c.Path = val; break;

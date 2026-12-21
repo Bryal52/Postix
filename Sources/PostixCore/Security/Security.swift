@@ -69,17 +69,21 @@ public enum ImportNotes {
             (r.spec.body.mode == .binary && !r.spec.body.binaryPath.isEmpty)
                 || (r.spec.body.mode == .formData && r.spec.body.form.contains { $0.enabled && $0.isFile && !$0.value.isEmpty })
         }.count
-        return note(scripts: scripts, files: files)
+        // Server certificates not checked (HTTP "verify SSL" off, gRPC "allow self-signed"): anyone on the network could
+        // read or change those requests.
+        let unchecked = requests.filter { !$0.spec.settings.verifySSL || $0.spec.grpc?.insecure == true }.count
+        return note(scripts: scripts, files: files, unchecked: unchecked)
     }
 
     public static func of(_ e: RequestEnvironment) -> String? {
         note(scripts: e.values.filter { $0.enabled && $0.type.isScript && !$0.value.isEmpty }.count, files: 0)
     }
 
-    static func note(scripts: Int, files: Int) -> String? {
+    static func note(scripts: Int, files: Int, unchecked: Int = 0) -> String? {
         var parts: [String] = []
         if scripts > 0 { parts.append("\(scripts) script\(scripts == 1 ? "" : "s") that run on Send and can read your variables") }
         if files > 0 { parts.append("\(files) request\(files == 1 ? "" : "s") that upload local files") }
+        if unchecked > 0 { parts.append("\(unchecked) request\(unchecked == 1 ? "" : "s") that don't check the server's certificate") }
         return parts.isEmpty ? nil : "Has " + parts.joined(separator: " and ") + ". Review them if the file is not yours."
     }
 }

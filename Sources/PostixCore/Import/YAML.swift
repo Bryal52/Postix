@@ -20,6 +20,12 @@ public enum YAML {
         var lines: [Line] = []
         var i = 0
         var anchors: [String: Any] = [:]
+        /// Aliases used so far: a file of nested aliases ("billion laughs") is refused instead of exploding.
+        var aliases = 0
+        mutating func countAlias() throws {
+            aliases += 1
+            if aliases > 10_000 { throw fail("too many aliases (*name): more than 10 000") }
+        }
 
         init(_ text: String) {
             let rawLines = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\t", with: "  ").components(separatedBy: "\n")
@@ -150,7 +156,7 @@ public enum YAML {
         /// A value written after "key:" or "- ", at `indent` (lines under it belong to it when deeper).
         mutating func value(_ text: String, indent: Int, line: Line) throws -> Any {
             var t = text
-            if t.hasPrefix("*") { return anchors[String(t.dropFirst())] ?? NSNull() }
+            if t.hasPrefix("*") { try countAlias(); return anchors[String(t.dropFirst())] ?? NSNull() }
             var anchor: String?
             if t.hasPrefix("&") {
                 let name = t.dropFirst().prefix { !$0.isWhitespace }
@@ -272,6 +278,11 @@ public enum YAML {
     struct Flow {
         let c: [Character]; var i = 0; let anchors: [String: Any]
         init(_ c: [Character], anchors: [String: Any]) { self.c = c; self.anchors = anchors }
+        var aliases = 0
+        mutating func countAlias() throws {
+            aliases += 1
+            if aliases > 10_000 { throw ParseError(line: 0, message: "too many aliases (*name): more than 10 000") }
+        }
         mutating func ws() { while i < c.count, c[i] == " " || c[i] == "\n" { i += 1 } }
         mutating func parse() throws -> Any { ws(); return try item() }
         mutating func item() throws -> Any {
@@ -315,7 +326,7 @@ public enum YAML {
             var s = ""
             while i < c.count, !",]}".contains(c[i]), !(c[i] == ":" && (i + 1 >= c.count || c[i + 1] == " ")) { s.append(c[i]); i += 1 }
             s = s.trimmingCharacters(in: .whitespaces)
-            if s.hasPrefix("*") { return anchors[String(s.dropFirst())] ?? NSNull() }
+            if s.hasPrefix("*") { try countAlias(); return anchors[String(s.dropFirst())] ?? NSNull() }
             return Parser.scalar(s)
         }
     }

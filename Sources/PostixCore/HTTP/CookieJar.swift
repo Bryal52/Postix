@@ -93,6 +93,14 @@ public final class CookieJar: @unchecked Sendable {
     // MARK: From responses, to requests
 
     /// Keeps the cookies a response set (Set-Cookie, joined or one per header).
+    /// A domain cookies must not be set for: one label ("com"), or a common public second level ("co.uk", "com.uz").
+    static func publicSuffixLike(_ domain: String) -> Bool {
+        let labels = domain.lowercased().split(separator: ".")
+        if labels.count <= 1 { return true }
+        let second: Set<String> = ["co", "com", "net", "org", "gov", "edu", "ac", "or", "ne", "go", "mil", "int", "biz", "info", "nom", "ltd", "plc", "me", "sch"]
+        return labels.count == 2 && second.contains(String(labels[0]))
+    }
+
     public func store(_ headers: [Header], from url: URL, now: Date = Date()) {
         let sets = headers.filter { $0.name.caseInsensitiveCompare("Set-Cookie") == .orderedSame }.map(\.value)
         guard !sets.isEmpty else { return }
@@ -104,6 +112,9 @@ public final class CookieJar: @unchecked Sendable {
                 let d = c.domain.hasPrefix(".") ? String(c.domain.dropFirst()) : c.domain
                 let raw = sets.first { $0.contains(c.name + "=") } ?? ""
                 let hostOnly = !raw.lowercased().contains("domain=")
+                // No "supercookies": a Domain= that is a top-level or public second-level domain (com, uz, co.uk…)
+                // would follow the user to every API under it.
+                if !hostOnly && Self.publicSuffixLike(d) { continue }
                 let new = StoredCookie(name: c.name, value: c.value, domain: d, path: c.path, expires: c.expiresDate,
                                        secure: c.isSecure, httpOnly: c.isHTTPOnly, hostOnly: hostOnly)
                 list.removeAll { $0.name == new.name && $0.domain == new.domain && $0.path == new.path }

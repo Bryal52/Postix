@@ -21,6 +21,19 @@ public sealed class VisualizerPane : DockPanel
         try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); } catch (Exception e) { Log.Error("visualizer", "Could not open the browser: " + e.Message); }
     };
 
+    /// Offline: the page may load nothing from the network and send nothing anywhere (fetch, images, frames, forms).
+    /// Online: https resources only (chart libraries from CDNs, as in Postman). The policy goes first in <head>,
+    /// so nothing later in the page can loosen it. The same as the Mac's.
+    public static string Guarded(string html)
+    {
+        var csp = NetworkMode.IsOnline
+            ? "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' https:; style-src 'unsafe-inline' https:; img-src data: blob: https:; font-src data: https:; connect-src https:; frame-src https:; form-action 'none'"
+            : "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; form-action 'none'";
+        var meta = $"<meta http-equiv=\"Content-Security-Policy\" content=\"{csp}\">";
+        var i = html.IndexOf("<head>", StringComparison.OrdinalIgnoreCase);
+        return i >= 0 ? html[..(i + 6)] + meta + html[(i + 6)..] : meta + html;
+    }
+
     static bool? available;
     /// Whether the WebView2 runtime can be used here.
     public static bool WebViewAvailable
@@ -84,7 +97,7 @@ public sealed class VisualizerPane : DockPanel
         Directory.CreateDirectory(dir);
         foreach (var old in Directory.GetFiles(dir, "*.html").Where(f => File.GetLastWriteTimeUtc(f) < DateTime.UtcNow.AddHours(-1))) { try { File.Delete(old); } catch { } }
         var file = Path.Combine(dir, $"visualize-{DateTime.Now:HHmmss}-{Guid.NewGuid().ToString("N")[..6]}.html");
-        File.WriteAllText(file, html);
+        File.WriteAllText(file, Guarded(html));
         WrittenFile = file;
         Open(new Uri(file).AbsoluteUri);
     }
@@ -100,7 +113,9 @@ sealed class WebView2Host : NativeControlHost
     Microsoft.Web.WebView2.Core.CoreWebView2Controller? controller;
     IntPtr hwnd;
 
-    public WebView2Host(string html) { this.html = html; }
+    public WebView2Host(string html) { this.html = VisualizerPane.Guarded(html); }
+    /// The page's own first load; after it, the main frame may not go anywhere else.
+    bool loaded;
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern IntPtr CreateWindowExW(int exStyle, string className, string windowName, int style, int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr param);
@@ -129,14 +144,20 @@ sealed class WebView2Host : NativeControlHost
             core.Settings.IsWebMessageEnabled = false;
             core.NavigationStarting += (_, e) =>
             {
-                if (e.Uri.StartsWith("data:", StringComparison.OrdinalIgnoreCase) || e.Uri.StartsWith("about:", StringComparison.OrdinalIgnoreCase) || e.Uri == ownFile) return;
+                // Only our own page, once. Later navigations (also to data: pages, which would drop the policy) are
+                // refused; a link the user clicked opens in the browser, a script moving the page doesn't — its URL
+                // could carry the response out.
+                if (!loaded) { loaded = true; return; }
+                if (e.Uri == ownFile) return;
                 e.Cancel = true;
-                if (e.IsUserInitiated && (e.Uri.StartsWith("https://") || e.Uri.StartsWith("http://"))) VisualizerPane.Open(e.Uri);
+                if (e.IsUserInitiated && (e.Uri.StartsWith("https://") || e.Uri.StartsWith("http://")) && NetworkMode.BlockReason(new Uri(e.Uri)) == null)
+                    VisualizerPane.Open(e.Uri);
             };
             core.NewWindowRequested += (_, e) =>
             {
                 e.Handled = true;
-                if (e.Uri.StartsWith("https://") || e.Uri.StartsWith("http://")) VisualizerPane.Open(e.Uri);
+                if (e.IsUserInitiated && (e.Uri.StartsWith("https://") || e.Uri.StartsWith("http://")) && NetworkMode.BlockReason(new Uri(e.Uri)) == null)
+                    VisualizerPane.Open(e.Uri);
             };
             Resize();
             if (html.Length < 1_500_000) core.NavigateToString(html);

@@ -32,6 +32,17 @@ extension UICheck {
         expect(ex.visualization?.error == nil && ex.visualization?.html.contains("<td>&lt;Eve&gt;</td>") == true,
                "visualizer: Send keeps the page: \(ex.visualization?.error ?? ex.scriptError ?? "none")")
 
+        // Offline: the page can't reach the network; Online: https only (CDN libraries).
+        let wasOnline = NetworkMode.isOnline
+        NetworkMode.isOnline = false
+        let off = VisualizerWebView.guarded("<html><head></head><body></body></html>")
+        NetworkMode.isOnline = true
+        let on = VisualizerWebView.guarded("<html><head></head><body></body></html>")
+        NetworkMode.isOnline = wasOnline
+        expect(off.hasPrefix("<html><head><meta http-equiv=\"Content-Security-Policy\"") && off.contains("connect-src 'none'") && !off.contains("https:"),
+               "visualizer: Offline page may not load or send anything")
+        expect(on.contains("connect-src https:") && on.contains("form-action 'none'"), "visualizer: Online page may load https resources only")
+
         var opened: [URL] = []
         let realOpen = VisualizerWebView.openExternal
         VisualizerWebView.openExternal = { opened.append($0) }
@@ -67,15 +78,16 @@ extension UICheck {
             expect(image.map { $0.size.width > 100 } == true, "visualizer: page drew (dark \(dark))")
 
             if !dark {
-                // A link or a script moving the page: the browser gets it, the page stays
+                // A clicked link goes to the browser; a script moving the page or opening a window on its own doesn't
+                // (it could carry the response out in the URL). The page stays either way.
                 _ = js("document.getElementById('docs').click()")
                 spin(1) { !opened.isEmpty }
-                _ = js("window.location.href = 'https://example.com/elsewhere'")
-                spin(1) { opened.count >= 2 }
-                _ = js("window.open('https://example.com/popup')")
-                spin(1) { opened.count >= 3 }
-                expect(opened.map(\.absoluteString) == ["https://example.com/docs", "https://example.com/elsewhere", "https://example.com/popup"],
-                       "visualizer: links open in the browser: \(opened)")
+                _ = js("window.location.href = 'https://example.com/elsewhere?data=secret'")
+                spin(0.6)
+                _ = js("window.open('https://example.com/popup?data=secret')")
+                spin(0.6)
+                expect(opened.map(\.absoluteString) == ["https://example.com/docs"],
+                       "visualizer: only a clicked link opens the browser: \(opened)")
                 expect(js("document.querySelectorAll('#users td').length") as? Int == 9 && web.url?.absoluteString == "about:blank",
                        "visualizer: page didn't navigate away")
             }

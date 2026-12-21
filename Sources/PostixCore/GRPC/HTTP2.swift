@@ -43,6 +43,7 @@ public final class H2Connection: @unchecked Sendable {
     private var isReady = false
 
     static let ourWindow = 16 * 1024 * 1024
+    static let maxHeaderBlock = 1 << 20
 
     public init(target: Target, identity: SecIdentity? = nil) {
         self.target = target
@@ -188,6 +189,8 @@ public final class H2Connection: @unchecked Sendable {
             } else {
                 headerBlock?.data += payload
             }
+            // A server can't grow a header block forever (CONTINUATION flood).
+            if (headerBlock?.data.count ?? 0) > Self.maxHeaderBlock { fail("The server sent more than 1 MB of headers"); return }
             if flags & 0x4 != 0, let hb = headerBlock {
                 headerBlock = nil
                 do {

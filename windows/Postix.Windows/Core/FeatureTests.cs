@@ -20,6 +20,7 @@ public static partial class SelfTest
         await OfflineTests();
         SearchDiffTests(); GrpcTests(); DocsTests(); await ExampleTests(); await VisualizerTests(b); await NetworkTests();
         await NetworkModeTests();
+        await SecurityReview12Tests();
         await AuthMoreTests();
         await CookieAndDataTests(b);
         await FeatureFlagTests(b);

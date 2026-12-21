@@ -156,7 +156,7 @@ public static partial class SelfTest
         Check(miss?.Status == 404 && miss.Text.Contains("routes"), "mock server: unknown route → 404 with routes");
 
         // Raw socket: two requests on one connection (keep-alive), then Connection: close
-        var raw = RawExchange(port, "GET /users/me HTTP/1.1\r\nHost: x\r\n\r\nGET /search?q=dogs HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        var raw = RawExchange(port, "GET /users/me HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\nGET /search?q=dogs HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
         Check(raw.Split("HTTP/1.1 200").Length == 3 && raw.Contains("{\"me\":true}") && raw.EndsWith("dogs"), "mock server: keep-alive serves two requests on one connection");
 
         // New examples are served without a restart

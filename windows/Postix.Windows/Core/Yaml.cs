@@ -13,9 +13,34 @@ public static class Yaml
 
     sealed record Line(int Number, int Indent, string Text, string Raw);
 
-    public static JsonNode? Parse(string text) => new Parser(text).Document();
+    public static JsonNode? Parse(string text)
+    {
+        aliases = 0; copied = 0;
+        return new Parser(text).Document();
+    }
 
-    static JsonNode? Copy(JsonNode? n) => n?.DeepClone();
+    /// Aliases copy their value: a file of nested aliases ("billion laughs") is refused instead of exploding.
+    [ThreadStatic] static int aliases, copied;
+    const int MaxAliases = 10_000, MaxCopiedNodes = 1_000_000;
+
+    static int Size(JsonNode? n) => n switch
+    {
+        JsonObject o => 1 + o.Sum(kv => Size(kv.Value)),
+        JsonArray a => 1 + a.Sum(Size),
+        _ => 1,
+    };
+
+    /// An anchor's own value is copied freely; `alias` marks a use of *name, which is counted.
+    static JsonNode? Copy(JsonNode? n, bool alias = false)
+    {
+        if (alias)
+        {
+            if (++aliases > MaxAliases) throw new ParseException(0, $"too many aliases (*name): more than {MaxAliases:N0}");
+            copied += Size(n);
+            if (copied > MaxCopiedNodes) throw new ParseException(0, "aliases expand to more than a million values");
+        }
+        return n?.DeepClone();
+    }
 
     sealed class Parser
     {
@@ -168,7 +193,7 @@ public static class Yaml
         JsonNode? Value(string text, int indent)
         {
             var t = text;
-            if (t.StartsWith('*')) return Copy(anchors.GetValueOrDefault(t[1..]));
+            if (t.StartsWith('*')) return Copy(anchors.GetValueOrDefault(t[1..]), alias: true);
             string? anchor = null;
             if (t.StartsWith('&'))
             {
@@ -358,7 +383,7 @@ public static class Yaml
             var sb = new StringBuilder();
             while (i < c.Length && !",]}".Contains(c[i]) && !(c[i] == ':' && (i + 1 >= c.Length || c[i + 1] == ' '))) { sb.Append(c[i]); i++; }
             var t = sb.ToString().Trim(' ');
-            if (t.StartsWith('*')) return Copy(anchors.GetValueOrDefault(t[1..]));
+            if (t.StartsWith('*')) return Copy(anchors.GetValueOrDefault(t[1..]), alias: true);
             return Parser.Scalar(t);
         }
     }

@@ -308,10 +308,14 @@ sealed class OpenApiImport(JsonObject root)
         return o;
     }
 
+    int sampleBudget;
+
     /// A sample value for a schema: its example, default or enum, else made from its type.
     JsonNode? Sample(JsonNode? schema, int depth = 0)
     {
-        if (depth >= 8 || Deref(schema) is not { } s) return null;
+        // Each sample may visit 20 000 schema nodes at most: $refs that fan out ("billion laughs") would make millions.
+        if (depth == 0) sampleBudget = 20_000;
+        if (--sampleBudget <= 0 || depth >= 8 || Deref(schema) is not { } s) return null;
         if (s.ContainsKey("example")) return s["example"]?.DeepClone();
         if (s.ContainsKey("default")) return s["default"]?.DeepClone();
         if (s["enum"] is JsonArray en && en.Count > 0) return en[0]?.DeepClone();

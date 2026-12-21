@@ -38,6 +38,14 @@ public final class MockServer: @unchecked Sendable {
     private var matcher: MockMatcher
     private let lock = NSLock()
 
+    /// The Host header names this machine: 127.0.0.1, localhost or [::1], with any port. No header (HTTP/1.0) passes.
+    public static func localHost(_ host: String?) -> Bool {
+        guard var h = host?.trimmingCharacters(in: .whitespaces).lowercased(), !h.isEmpty else { return host == nil }
+        if h.hasPrefix("[") { h = String(h[h.index(after: h.startIndex)..<(h.firstIndex(of: "]") ?? h.endIndex)]) }
+        else if let colon = h.lastIndex(of: ":") { h = String(h[..<colon]) }
+        return h == "127.0.0.1" || h == "localhost" || h == "::1"
+    }
+
     static let maxHead = 64 * 1024
     static let maxBody = 16 * 1024 * 1024
 
@@ -167,6 +175,10 @@ public final class MockServer: @unchecked Sendable {
                                       String(l[l.index(after: i)...]).trimmingCharacters(in: .whitespaces)))
             }
             func value(_ n: String) -> String? { headers.first { $0.name.caseInsensitiveCompare(n) == .orderedSame }?.value }
+            // DNS rebinding: a web page can point its own name at 127.0.0.1 and read the examples. Only local names pass.
+            guard Self.localHost(value("Host")) else {
+                send(c, Self.plain(421, "This mock server answers only requests to 127.0.0.1, localhost or [::1]"), close: true); return
+            }
             if value("Transfer-Encoding")?.lowercased().contains("chunked") == true {
                 send(c, Self.plain(411, "Chunked request bodies are not supported; send Content-Length"), close: true); return
             }

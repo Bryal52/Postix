@@ -333,6 +333,9 @@ public static class Postman
         var parts = new List<string>();
         if (scripts > 0) parts.Add($"{scripts} script(s) that run on Send and can read your variables");
         if (files > 0) parts.Add($"{files} request(s) that upload local files");
+        // Server certificates not checked (HTTP "verify SSL" off, gRPC "allow self-signed").
+        var noVerify = nodes.Count(n => n.Spec is { } s && (!s.Settings.VerifySsl || s.Grpc?.Insecure == true));
+        if (noVerify > 0) parts.Add($"{noVerify} request(s) that don't check the server's certificate");
         return parts.Count == 0 ? null : "Has " + string.Join(" and ", parts) + ". Review them if the file is not yours.";
     }
 }

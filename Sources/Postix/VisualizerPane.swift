@@ -59,6 +59,18 @@ struct VisualizerWebView: NSViewRepresentable {
         web.uiDelegate = nil
     }
 
+    /// Offline: the page may load nothing from the network and send nothing anywhere (fetch, images, frames,
+    /// forms). Online: https resources are allowed (chart libraries from CDNs, as in Postman's visualizer).
+    static func guarded(_ html: String) -> String {
+        let csp = NetworkMode.isOnline
+            ? "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' https:; style-src 'unsafe-inline' https:; img-src data: blob: https:; font-src data: https:; connect-src https:; frame-src https:; form-action 'none'"
+            : "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; form-action 'none'"
+        let meta = "<meta http-equiv=\"Content-Security-Policy\" content=\"\(csp)\">"
+        // First thing in <head>: a policy can only be tightened by anything that comes later.
+        if let r = html.range(of: "<head>", options: .caseInsensitive) { return html.replacingCharacters(in: r, with: "<head>" + meta) }
+        return meta + html
+    }
+
     /// Where links leave to (the default browser); the window check swaps it to record instead.
     nonisolated(unsafe) static var openExternal: (URL) -> Void = { NSWorkspace.shared.open($0) }
 
@@ -67,7 +79,7 @@ struct VisualizerWebView: NSViewRepresentable {
 
         func load(_ html: String, in web: WKWebView) {
             shown = html
-            web.loadHTMLString(html, baseURL: URL(string: "about:blank"))
+            web.loadHTMLString(VisualizerWebView.guarded(html), baseURL: URL(string: "about:blank"))
         }
 
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
@@ -77,15 +89,22 @@ struct VisualizerWebView: NSViewRepresentable {
             if url?.absoluteString == "about:blank" || url?.scheme == "about" || action.targetFrame?.isMainFrame == false {
                 decisionHandler(.allow); return
             }
-            // A clicked link or a script moving the page: open it in the browser, keep the page
-            if let url, ["http", "https", "mailto"].contains(url.scheme?.lowercased() ?? "") { VisualizerWebView.openExternal(url) }
+            // A link the user clicked: open it in the browser, keep the page. A script moving the page on its own
+            // (location = "https://…?data=…") could carry the response out: refused.
+            if action.navigationType == .linkActivated, let url, ["http", "https", "mailto"].contains(url.scheme?.lowercased() ?? ""),
+               NetworkMode.blockReason(for: url) == nil || url.scheme?.lowercased() == "mailto" {
+                VisualizerWebView.openExternal(url)
+            }
             decisionHandler(.cancel)
         }
 
         /// window.open / target=_blank: the default browser instead of a new window.
         func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                      for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-            if let url = action.request.url, ["http", "https"].contains(url.scheme?.lowercased() ?? "") { VisualizerWebView.openExternal(url) }
+            if action.navigationType == .linkActivated, let url = action.request.url, ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+               NetworkMode.blockReason(for: url) == nil {
+                VisualizerWebView.openExternal(url)
+            }
             return nil
         }
     }

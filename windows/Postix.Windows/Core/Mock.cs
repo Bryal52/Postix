@@ -184,6 +184,17 @@ public sealed class MockServer : IDisposable
     volatile MockMatcher matcher;
     readonly List<TcpClient> clients = new();
 
+    /// The Host header names this machine: 127.0.0.1, localhost or [::1], with any port. No header (HTTP/1.0) passes.
+    public static bool LocalHost(string? host)
+    {
+        if (host == null) return true;
+        var h = host.Trim().ToLowerInvariant();
+        if (h.Length == 0) return false;
+        if (h.StartsWith('[')) { var close = h.IndexOf(']'); h = close > 0 ? h[1..close] : h[1..]; }
+        else if (h.LastIndexOf(':') is var colon and > 0) h = h[..colon];
+        return h is "127.0.0.1" or "localhost" or "::1";
+    }
+
     const int MaxHead = 64 * 1024;
     const int MaxBody = 16 * 1024 * 1024;
 
@@ -301,6 +312,8 @@ public sealed class MockServer : IDisposable
                     if (i > 0) headers.Add(new(l[..i].Trim(), l[(i + 1)..].Trim()));
                 }
                 string? Value(string n) => headers.FirstOrDefault(h => h.Name.Equals(n, StringComparison.OrdinalIgnoreCase))?.Value;
+                // DNS rebinding: a web page can point its own name at 127.0.0.1 and read the examples. Only local names pass.
+                if (!LocalHost(Value("Host"))) { await Send(s, Plain(421, "This mock server answers only requests to 127.0.0.1, localhost or [::1]")); return; }
                 if (Value("Transfer-Encoding")?.ToLowerInvariant().Contains("chunked") == true)
                 { await Send(s, Plain(411, "Chunked request bodies are not supported; send Content-Length")); return; }
                 var length = int.TryParse(Value("Content-Length") ?? "0", out var n) ? n : -1;

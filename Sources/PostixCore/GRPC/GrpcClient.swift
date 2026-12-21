@@ -124,6 +124,10 @@ public final class GrpcCall: @unchecked Sendable {
     }
 
     private var sawHeaders = false
+    private var received = 0
+    /// Limits against a server that floods: one message, and everything in one call.
+    public static let maxMessage = 64 << 20
+    public static let maxTotal = 256 << 20
 
     private func event(_ e: H2Connection.Event) {
         switch e {
@@ -146,10 +150,19 @@ public final class GrpcCall: @unchecked Sendable {
                 trailers(h)
             }
         case let .data(d, end):
+            received += d.count
+            if received > Self.maxTotal {
+                if let stream { connection.reset(stream: stream) }; finish(GrpcStatus(code: 8, message: "The server sent more than \(Self.maxTotal >> 20) MB in this call, stopped", trailers: []))
+                return
+            }
             buffer += d
             while buffer.count >= 5 {
                 let b = [UInt8](buffer.prefix(5))
                 let n = Int(UInt32(b[1]) << 24 | UInt32(b[2]) << 16 | UInt32(b[3]) << 8 | UInt32(b[4]))
+                if n > Self.maxMessage {   // don't wait for (or keep) a message announced as gigabytes
+                    if let stream { connection.reset(stream: stream) }; finish(GrpcStatus(code: 8, message: "The server announced a \(n >> 20) MB message; Postix reads up to \(Self.maxMessage >> 20) MB", trailers: []))
+                    return
+                }
                 guard buffer.count >= 5 + n else { break }
                 let start = buffer.startIndex + 5
                 let msg = Data(buffer[start..<start + n])

@@ -90,6 +90,10 @@ A screenshot of the window can be saved to Downloads to drag into the issue.
 - History (requests as sent, real tokens included) is encrypted with AES-GCM; the key is in the Keychain. A history that can't be decrypted is moved aside as `history-unreadable-*.bin`, never erased.
 - Collections, environments, flows and tabs are encrypted too when Settings → Features → "Encrypt data files" is on; the Online/Offline choice and the cookie jar are always encrypted. Exported environments contain secret values, as in Postman — use "Export with Password" to share them.
 - Offline by default: nothing leaves the computer except to localhost and the local network until you switch to Online.
+- Offline also covers redirects (a local server can't redirect a request out to the internet) and the Visualizer page (a Content-Security-Policy lets it load and send nothing; Online it may load https resources). The page opens your browser only for a link you click.
+- The mock server answers only requests addressed to 127.0.0.1 / localhost / [::1] (no DNS-rebinding reads from web pages).
+- gRPC: at most 64 MB per message, 256 MB per call and 1 MB of headers from a server. The cookie jar refuses cookies for whole top-level domains (`Domain=com`, `co.uk`). YAML/OpenAPI imports can't blow up through nested aliases or references.
+- Importing a collection also says when it has requests that don't check the server's certificate.
 
 ## Checks
 

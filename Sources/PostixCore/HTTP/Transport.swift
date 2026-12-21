@@ -265,6 +265,14 @@ public final class URLSessionTransport: NSObject, HTTPTransport, URLSessionDataD
     // curl does not follow redirects unless -L is given.
     public func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                            newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        // Offline: a local server must not be able to send us out to the internet with a redirect.
+        if options(of: session).followRedirects, let url = request.url, let why = NetworkMode.blockReason(for: url) {
+            lock.withLock { pending[key(session, task)]?.refused = why }
+            NetworkMode.blocked()
+            completionHandler(nil)
+            task.cancel()
+            return
+        }
         // Followed redirects to another site lose Authorization and Cookie, as in curl (no token leaks to a third party).
         completionHandler(options(of: session).followRedirects ? Redact.redirect(request, from: task.originalRequest?.url) : nil)
     }
