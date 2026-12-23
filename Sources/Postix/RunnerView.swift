@@ -99,7 +99,8 @@ private struct RunnerContent: View {
                 Divider()
                 GeometryReader { geo in
                     HStack(spacing: 12) {
-                        resultsTable.frame(width: max(360, geo.size.width * 0.42))
+                        // Wide enough for all six columns; the response keeps its 400 for all sections.
+                        resultsTable.frame(width: max(360, min(max(500, geo.size.width * 0.42), geo.size.width - 412)))
                         detail.frame(maxWidth: .infinity)
                     }
                 }
@@ -164,14 +165,15 @@ private struct RunnerContent: View {
                         .font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1)
                 } else { Text("—").foregroundStyle(.tertiary) }
             }
-            .width(min: 30, ideal: state.dataRows.isEmpty ? 30 : 80, max: 160)
+            .width(min: 30, ideal: state.dataRows.isEmpty ? 30 : 70, max: 160)
             TableColumn("Request") { r in
                 HStack(spacing: 6) {
                     Text(r.execution.sent?.method ?? "").font(.system(size: 9.5, weight: .bold, design: .rounded))
                         .foregroundStyle(Palette.method(r.execution.sent?.method ?? ""))
-                    Text(r.name)
+                    Text(r.name).lineLimit(1)
                 }
             }
+            .width(min: 80, ideal: 96)
             TableColumn("Status") { r in
                 if let s = r.execution.response?.status { Pill(text: "\(s)", color: Brand.status(s)) }
                 else if r.execution.skipped { Pill(text: "skip", color: .secondary) }

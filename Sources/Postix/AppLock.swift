@@ -69,7 +69,7 @@ struct LockScreen: View {
                 .font(.system(size: 34, weight: .regular))
                 .foregroundStyle(Brand.accent)
             Text("Postix is locked").font(.system(size: 18, weight: .semibold))
-            Text("Your collections, environments and history are encrypted on this Mac.")
+            Text("Unlock to see your collections, environments and history.")
                 .font(.system(size: 12.5)).foregroundStyle(Palette.textSecondary)
             Button { unlock() } label: {
                 Label("Unlock with \(AppLock.biometryName)", systemImage: "touchid").padding(.horizontal, 6)

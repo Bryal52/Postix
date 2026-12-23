@@ -61,6 +61,7 @@ enum Palette {
     static func method(_ m: String) -> Color {
         switch m {
         case "GET": return Color(nsColor: dynamic(0x1F8A5B, 0x4CC38A))
+        case "GRPC": return Brand.teal
         case "POST": return Color(nsColor: dynamic(0xB86E00, 0xF0B04B))
         case "PUT": return Color(nsColor: dynamic(0x2D63C8, 0x6EA0F5))
         case "PATCH": return Color(nsColor: dynamic(0x7A4FD0, 0xA98BFA))

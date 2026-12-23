@@ -10,6 +10,7 @@ extension UICheck {
         app.newGrpcTab()
         let tabId = app.selectedId
         expect(app.tab(tabId)?.spec.isGrpc == true && app.tab(tabId)?.spec.method == "GRPC", "grpc: New gRPC Request opens a gRPC tab")
+        expect(app.tab(tabId)?.method == "GRPC", "grpc: a new tab says GRPC before it has an address")
         // "+" offers HTTP and gRPC
         for dark in [false, true] {
             let w = Win(NewTabMenu().padding(4).background(Palette.surface), model: app, size: NSSize(width: 320, height: 150), dark: dark)

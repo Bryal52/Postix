@@ -7,13 +7,13 @@ typealias UIState<Value> = SwiftUI.State<Value>
 
 // Postix --render-preview out.png: draws the window with sample data (for checking the look), reads no user files.
 if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--render-preview" {
-    MainActor.assumeIsolated { Preview.render(to: CommandLine.arguments[2]) }
+    MainActor.assumeIsolated { QuietWindows.start(); Preview.render(to: CommandLine.arguments[2]) }
     exit(0)
 }
 
 // Postix --ui-check <dir>: types into fields and does what buttons do, off screen, with a fake server; saves screenshots.
 if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--ui-check" {
-    let code = MainActor.assumeIsolated { UICheck.run(CommandLine.arguments[2]) }
+    let code = MainActor.assumeIsolated { QuietWindows.start(); return UICheck.run(CommandLine.arguments[2]) }
     exit(code)
 }
 

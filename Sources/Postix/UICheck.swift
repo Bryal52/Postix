@@ -909,6 +909,7 @@ enum UICheck {
                    "step 2 got the picked token: \(second?.execution.sent?.headers.map(\.value) ?? [])")
             expect(session.nextStepId == nil, "flow finished")
             w.snapshot(shot("24-flow-done"))
+            expect(cutRows(w).isEmpty, "flow: response sections not cut off: \(cutRows(w))")
 
             // Reset + Run all, then a failing step stops it
             session.reset()
@@ -954,6 +955,9 @@ enum UICheck {
         let perm = ((try? FileManager.default.attributesOfItem(atPath: logDir.appendingPathComponent("postix.log").path))?[.posixPermissions] as? NSNumber)?.intValue
         expect(perm == 0o600, "log file is private: \(String(perm ?? -1, radix: 8))")
 
+        // Popovers, hover cards and menus that macOS put on a real screen: there, but never visible.
+        expect(NSApp.windows.allSatisfy { !$0.isVisible || $0.alphaValue == 0 }, "no window of the check can be seen")
+        if !QuietWindows.caught.isEmpty { print("  hidden on a real screen: \(QuietWindows.caught.sorted().joined(separator: ", "))") }
         print("ui-check: \(passed) passed, \(failures) failed")
         return failures == 0 ? 0 : 1
     }
@@ -1092,6 +1096,14 @@ enum UICheck {
     if let f = v as? NSTextField, f.stringValue == value { return f.convert(f.bounds, to: nil) }
     for c in v.subviews { if let r = fieldFrame(c, value: value) { return r } }
     return nil
+}
+
+/// Rows of buttons (low scroll views) whose content is wider than their place: something is cut off at the edge.
+@MainActor func cutRows(_ w: UICheck.Win) -> [String] {
+    w.all(NSScrollView.self).compactMap { s in
+        guard s.frame.height < 40, s.frame.height > 0, let d = s.documentView, d.frame.width > s.contentView.bounds.width + 1 else { return nil }
+        return "\(Int(d.frame.width)) in \(Int(s.contentView.bounds.width))"
+    }
 }
 
 /// A ui-check window that stays where it's put (off screen) instead of being moved onto a display.

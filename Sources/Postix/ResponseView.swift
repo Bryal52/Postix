@@ -70,15 +70,28 @@ struct ResponseView: View {
     // MARK: Header: sections on the left, status · time · size on the right
 
     private func header(_ ex: Execution) -> some View {
-        HStack(spacing: 2) {
-            ScrollView(.horizontal, showsIndicators: false) {
+        // Everything in one row when it fits. In a narrow pane (Runner, Flows) the status goes above the sections,
+        // so no section is cut off; they scroll only if even that is too narrow.
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 2) {
+                HStack(spacing: 2) { sectionButtons(ex) }
+                Spacer(minLength: 8)
+                statusAndCopy(ex)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 2) { statusAndCopy(ex); Spacer(minLength: 0) }.padding(.leading, 6)
                 HStack(spacing: 2) { sectionButtons(ex) }
             }
-            .layoutPriority(1)
-            Spacer(minLength: 8)
-            statusBlock(ex).fixedSize()
-            CopyButton(help: "Copy \(tab == .body ? "response body" : tab.rawValue.lowercased())") { copyText(ex) }
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 2) { statusAndCopy(ex); Spacer(minLength: 0) }.padding(.leading, 6)
+                ScrollView(.horizontal, showsIndicators: false) { HStack(spacing: 2) { sectionButtons(ex) } }
+            }
         }
+    }
+
+    @ViewBuilder private func statusAndCopy(_ ex: Execution) -> some View {
+        statusBlock(ex).fixedSize()
+        CopyButton(help: "Copy \(tab == .body ? "response body" : tab.rawValue.lowercased())") { copyText(ex) }
     }
 
     /// What the open response tab shows, as text.

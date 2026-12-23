@@ -52,6 +52,12 @@ extension UICheck {
             state.selected = state.results.dropFirst().first?.id
             spin(0.4)
             w.snapshot(shot("53-runner-data-\(dark ? "dark" : "light")"))
+            // Nothing pushed out of sight: every table column, and every section of the narrow response pane
+            if let t = w.all(NSTableView.self).first(where: { $0.numberOfColumns == 6 }), let clip = t.enclosingScrollView?.contentView {
+                let end = t.rect(ofColumn: t.numberOfColumns - 1).maxX
+                expect(end <= clip.bounds.width + 1, "runner: the Tests column is in view (\(Int(end)) of \(Int(clip.bounds.width)))")
+            } else { expect(false, "runner: results table found") }
+            expect(cutRows(w).isEmpty, "runner: response sections not cut off: \(cutRows(w))")
         }
     }
 }

@@ -144,6 +144,7 @@ struct RequestTab: Codable, Identifiable, Equatable {
 
     var method: String? {
         guard kind == .request else { return nil }
+        if spec.isGrpc { return "GRPC" }   // its address is in the gRPC part, not in `url`
         return spec.url.trimmingCharacters(in: .whitespaces).isEmpty && source == nil ? nil : spec.method
     }
 

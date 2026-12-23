@@ -49,7 +49,7 @@ public sealed class LockScreen : Border
         icon.Res(PathIcon.ForegroundProperty, "Accent");
         stack.Children.Add(icon);
         stack.Children.Add(new TextBlock { Text = "Postix is locked", FontSize = 18, FontWeight = FontWeight.SemiBold, HorizontalAlignment = HorizontalAlignment.Center }.Res(TextBlock.ForegroundProperty, "Text"));
-        stack.Children.Add(new TextBlock { Text = "Your collections, environments and history are encrypted on this PC.", FontSize = 12.5, HorizontalAlignment = HorizontalAlignment.Center }.Res(TextBlock.ForegroundProperty, "TextSecondary"));
+        stack.Children.Add(new TextBlock { Text = "Unlock to see your collections, environments and history.", FontSize = 12.5, HorizontalAlignment = HorizontalAlignment.Center }.Res(TextBlock.ForegroundProperty, "TextSecondary"));
         UnlockButton = Kit.Button("Unlock with " + WindowsHello.Name, Icons.Lock, "primary", click: () => _ = unlock());
         UnlockButton.HorizontalAlignment = HorizontalAlignment.Center;
         UnlockButton.Margin = new Thickness(0, 4, 0, 0);

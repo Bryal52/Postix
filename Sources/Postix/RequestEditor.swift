@@ -201,7 +201,7 @@ struct HeadersSection: View {
                 }
                 .buttonStyle(QuietButtonStyle())
                 .help("Headers added on Send by Authorization, Body and macOS")
-                Text("added on Send, not editable here").font(.system(size: 11)).foregroundStyle(.tertiary)
+                Text("added on Send, not editable here").font(.system(size: 11)).foregroundStyle(Palette.textSecondary)
                 Spacer()
             }
             if showAuto {
