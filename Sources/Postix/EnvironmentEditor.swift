@@ -37,7 +37,8 @@ struct EnvironmentEditor: View {
                             .help("Save as .postman_environment.json")
                     }
                 }
-                EnvTable(rows: Binding(get: { env.values }, set: { v in app.updateEnvironment(env.id) { $0.values = v } }))
+                // Reads the model, not `env`: that is a copy from when this view was built.
+                EnvTable(rows: Binding(get: { app.workspace.environments.first { $0.id == environmentId }?.values ?? [] }, set: { v in app.updateEnvironment(env.id) { $0.values = v } }))
                 Text("Environment scripts run before collection, folder and request scripts, for every request while the environment is active.")
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -73,11 +74,13 @@ struct EnvTable: View {
     @UIState private var hovered: UUID?
     @UIState private var revealed: Set<UUID> = []
     @UIState private var openScript: UUID?
+    @UIState private var live = LiveRows<EnvVariable>()
 
     private let rowHeight: CGFloat = 32
     private let line = Palette.border
 
     var body: some View {
+        let _ = live.rows = $rows
         VStack(spacing: 10) {
             GeometryReader { geo in
                 let keyWidth = max(170, min(320, geo.size.width * 0.3))
@@ -99,10 +102,10 @@ struct EnvTable: View {
                     Rectangle().fill(line).frame(height: 1)
                     ScrollView {
                         LazyVStack(spacing: 0) {
-                            ForEach($rows) { $row in
+                            ForEach(rows) { row in
                                 // A view of its own, compared by value: LazyVStack asks for each row more than once,
                                 // and an unchanged row is then not built again (500 rows opened 2× slower without it).
-                                EnvRow(row: $row, keyWidth: keyWidth, allowScripts: allowScripts,
+                                EnvRow(row: live.binding(row), shown: row, keyWidth: keyWidth, allowScripts: allowScripts,
                                        hovered: hovered == row.id, scriptOpen: openScript == row.id,
                                        revealed: revealed.contains(row.id), actions: rowActions)
                                     .equatable()
@@ -165,6 +168,8 @@ struct EnvTable: View {
 /// One row of the environment table. Equatable by what it shows, so SwiftUI rebuilds only rows that changed.
 struct EnvRow: View, Equatable {
     @Binding var row: EnvVariable
+    /// The row as it was when this view was built. `row` always reads the newest value, so comparing it says nothing.
+    let shown: EnvVariable
     let keyWidth: CGFloat
     let allowScripts: Bool
     let hovered: Bool
@@ -184,7 +189,7 @@ struct EnvRow: View, Equatable {
 
     nonisolated static func == (a: EnvRow, b: EnvRow) -> Bool {
         MainActor.assumeIsolated {
-            a.row == b.row && a.keyWidth == b.keyWidth && a.allowScripts == b.allowScripts
+            a.shown == b.shown && a.keyWidth == b.keyWidth && a.allowScripts == b.allowScripts
                 && a.hovered == b.hovered && a.scriptOpen == b.scriptOpen && a.revealed == b.revealed
         }
     }
@@ -192,7 +197,7 @@ struct EnvRow: View, Equatable {
     private var divider: some View { Rectangle().fill(Palette.border).frame(width: 1) }
 
     var body: some View {
-        let r = row
+        let r = shown
         HStack(spacing: 0) {
             Toggle("", isOn: $row.enabled).labelsHidden().toggleStyle(.checkbox).frame(width: 34)
             divider
@@ -204,13 +209,22 @@ struct EnvRow: View, Equatable {
                 .padding(.horizontal, 10)
                 .frame(maxWidth: .infinity, alignment: .leading)
             divider
-            Picker("", selection: Binding(get: { r.type }, set: { t in
-                row.type = t
-                if t.isScript { actions.openScript(r.id) }
-            })) {
-                ForEach(EnvValueType.allCases.filter { allowScripts || !$0.isScript }, id: \.self) { t in Text(t.title).tag(t) }
+            // Drawn, not a system pop-up button: one of those per row was the slowest part of opening the table.
+            // The menu itself is the system one, made on click.
+            Button {
+                PopupMenu.show(EnvValueType.allCases.filter { allowScripts || !$0.isScript }.map { t in
+                    (t.title, { row.type = t; if t.isScript { actions.openScript(r.id) } })
+                }, checked: r.type.title)
+            } label: {
+                HStack(spacing: 4) {
+                    Text(r.type.title)
+                    Image(systemName: "chevron.up.chevron.down").font(.system(size: 8, weight: .semibold)).foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
             }
-            .labelsHidden().pickerStyle(.menu).buttonStyle(.borderless)
+            .buttonStyle(.plain)
+            .accessibilityLabel("Type")
+            .accessibilityValue(r.type.title)
             .fixedSize()
             .padding(.horizontal, 8)
             .frame(width: 170, alignment: .leading)
@@ -235,7 +249,7 @@ struct EnvRow: View, Equatable {
 
     @ViewBuilder
     private var valueCell: some View {
-        let r = row
+        let r = shown
         switch r.type {
         case .preScript, .postScript:
             Button { actions.toggleScript(r.id) } label: {

@@ -40,7 +40,7 @@ jobs:
       - name: Publish
         run: >
           dotnet publish windows/Postix.Windows -c Release -r win-x64 --self-contained true --no-restore
-          -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true
+          -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=none
           -o dist/win
 
       - name: Self-test (real requests to a local test server)
@@ -48,6 +48,13 @@ jobs:
         run: |
           $p = Start-Process dist/win/Postix.exe -ArgumentList "--selftest" -NoNewWindow -Wait -PassThru -RedirectStandardOutput selftest.txt
           Get-Content -Encoding UTF8 selftest.txt
+          if ($p.ExitCode -ne 0) { exit 1 }
+
+      - name: Windows-only parts (DPAPI, Windows Hello, WebView2) in the real, trimmed app
+        shell: pwsh
+        run: |
+          $p = Start-Process dist/win/Postix.exe -ArgumentList "--native-check" -NoNewWindow -Wait -PassThru -RedirectStandardOutput native.txt
+          Get-Content -Encoding UTF8 native.txt
           if ($p.ExitCode -ne 0) { exit 1 }
 
       - name: Window check (headless, with screenshots)

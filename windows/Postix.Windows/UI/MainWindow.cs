@@ -438,7 +438,6 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    public IReadOnlyList<Control> TabChips => tabRow.Children.ToList();
 
     Control TabChip(Tab t)
     {

@@ -48,10 +48,9 @@ public static partial class SelfTest
             "review: mock refuses other Host names");
         using (var mock = new MockServer(SampleExampleCollection()))
         {
-            var mp = MockServer.FreePort(4100);
             try
             {
-                mock.Start(mp);
+                var mp = StartOnFreePort(mock, MockServer.FreePort(4100));
                 var raw = RawExchange(mp, "GET /users/me HTTP/1.1\r\nHost: evil.example:4100\r\n\r\n");
                 Check(raw.StartsWith("HTTP/1.1 421"), "review: mock answers 421 to a rebinding Host: " + raw.Split("\r\n")[0]);
             }

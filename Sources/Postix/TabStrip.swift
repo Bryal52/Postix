@@ -86,6 +86,8 @@ struct TabStrip: View {
             let width = max(Self.minTab, min(220, fit))
             let content = lead + labels + CGFloat(visible.count) * (width - flare) + flare
             let overflow = content > geo.size.width - plusWidth + 0.5
+            // For every tab's right-click menu; worked out once, not per tab.
+            let groupTitles = app.groups.map { groupTitle($0) }
             let _ = box.update(first: visible.first?.id, last: visible.last?.id, width: min(content, geo.size.width - plusWidth), overflow: overflow)
             HStack(alignment: .bottom, spacing: 0) {
                 ScrollViewReader { proxy in
@@ -97,7 +99,7 @@ struct TabStrip: View {
                                 }
                                 // Tabs of a collapsed group shrink to nothing instead of vanishing, so the change animates.
                                 let hidden = app.isHidden(tab)
-                                tabView(tab, index: i, width: hidden ? 0 : width)
+                                tabView(tab, index: i, width: hidden ? 0 : width, groupTitles: groupTitles)
                                     .frame(width: hidden ? 0 : nil, alignment: .leading)
                                     .clipped()
                                     .opacity(hidden ? 0 : 1)
@@ -199,7 +201,9 @@ struct TabStrip: View {
 
     // MARK: Tab
 
-    private func tabView(_ tab: RequestTab, index: Int, width: CGFloat) -> some View {
+    /// Every keystroke in a request changes `app.tabs`, so the strip's body runs again. Each tab is compared by what it
+    /// shows and only a changed one is built anew: with 120 tabs, typing took 90 ms per character without this.
+    private func tabView(_ tab: RequestTab, index: Int, width: CGFloat, groupTitles: [String]) -> some View {
         let selected = tab.id == app.selectedId
         let isHovered = (hovered ?? TabStrip.forcedHover) == tab.id && dragId == nil
         // Chrome hides the separator next to the selected, hovered or dragged tab.
@@ -207,7 +211,21 @@ struct TabStrip: View {
         let separator = width > 0 && !selected && !isHovered && tab.id != dragId
             && next.map { $0.id != app.selectedId && $0.id != hovered && $0.id != dragId } ?? false
 
-        return tabFace(tab, width: width, selected: selected, hovered: isHovered, separator: separator)
+        let key = TabCell.Key(
+            title: (tab.isUnsaved ? "*" : "") + app.title(tab), unsaved: tab.isUnsaved, kind: tab.kind, method: tab.method,
+            running: app.runningTabs.contains(tab.id), groupId: tab.groupId, groups: app.groups, groupTitles: groupTitles,
+            onlyTab: app.tabs.count < 2, width: width, selected: selected, hovered: isHovered, separator: separator,
+            dragged: dragId == tab.id, editing: editingTab == tab.id)
+        return TabCell(key: key) {
+            AnyView(tabCell(tab, width: width, selected: selected, hovered: isHovered, separator: separator))
+        }
+        .equatable()
+    }
+
+    /// A tab with its clicks, dragging and menu. It isn't rebuilt while it looks the same, so `tab` may be old here:
+    /// actions pass its id and look the tab up again.
+    private func tabCell(_ tab: RequestTab, width: CGFloat, selected: Bool, hovered isHovered: Bool, separator: Bool) -> some View {
+        tabFace(tab, width: width, selected: selected, hovered: isHovered, separator: separator)
             // The dragged tab is drawn floating above the strip; its slot stays as an empty gap.
             .opacity(dragId == tab.id ? 0 : 1)
             .background(FrameReporter(id: tab.id, report: setFrame))
@@ -215,7 +233,7 @@ struct TabStrip: View {
             .contentShape(ChromeTabShape(flare: flare))
             .onHover { hovered = $0 ? tab.id : (hovered == tab.id ? nil : hovered); if $0 { TabStrip.lastHovered = tab.id } }
             .simultaneousGesture(TapGesture().onEnded { app.select(tab.id) })
-            .simultaneousGesture(TapGesture(count: 2).onEnded { startRename(tab) })
+            .simultaneousGesture(TapGesture(count: 2).onEnded { startRename(tab.id) })
             .gesture(DragGesture(minimumDistance: 4, coordinateSpace: .named("strip"))
                 .onChanged { v in dragChanged(tab.id, v) }
                 .onEnded { _ in dragEnded() })
@@ -314,7 +332,7 @@ struct TabStrip: View {
     }
 
     private func closeButton(_ tab: RequestTab) -> some View {
-        Button { close(tab) } label: {
+        Button { close(tab.id) } label: {
             Image(systemName: "xmark").font(.system(size: 8, weight: .bold)).frame(width: 16, height: 16)
         }
         .buttonStyle(StripButtonStyle(round: true))
@@ -394,15 +412,16 @@ struct TabStrip: View {
             Button("Remove from Group") { app.move(tab.id, into: nil) }
         }
         Divider()
-        Button("Rename") { startRename(tab) }
+        Button("Rename") { startRename(tab.id) }
         Button("Duplicate") { app.duplicate(tab.id) }
         Divider()
-        Button("Close") { close(tab) }
+        Button("Close") { close(tab.id) }
         Button("Close Other Tabs") { app.closeOthers(tab.id) }
             .disabled(app.tabs.count < 2)
     }
 
-    private func startRename(_ tab: RequestTab) {
+    private func startRename(_ id: UUID) {
+        guard let tab = app.tab(id) else { return }
         if tab.kind == .globals { return }
         if case .runner = tab.kind { return }
         editingGroup = nil
@@ -456,7 +475,8 @@ struct TabStrip: View {
             : "Your changes will be lost if you don't save them."
     }
 
-    private func close(_ tab: RequestTab) {
+    private func close(_ id: UUID) {
+        guard let tab = app.tab(id) else { return }
         let unsaved = tab.source == nil ? !tab.isEmpty : tab.isDirty
         if !unsaved { app.closeTab(tab.id) } else { confirmClose = tab.id }
     }
@@ -533,6 +553,28 @@ struct TabStrip: View {
     }
 }
 
+/// One tab of the strip, built again only when something it shows (or its menu needs) has changed.
+struct TabCell: View, Equatable {
+    struct Key: Equatable {
+        var title: String, unsaved: Bool, kind: TabKind, method: String?, running: Bool
+        var groupId: UUID?, groups: [TabGroup], groupTitles: [String], onlyTab: Bool
+        var width: CGFloat, selected: Bool, hovered: Bool, separator: Bool, dragged: Bool, editing: Bool
+    }
+
+    let key: Key
+    let content: () -> AnyView
+    /// How many tabs were built so far (window check).
+    static var built = 0
+
+    // A name being typed always redraws.
+    nonisolated static func == (a: TabCell, b: TabCell) -> Bool { !a.key.editing && !b.key.editing && a.key == b.key }
+
+    var body: some View {
+        let _ = { TabCell.built += 1 }()
+        content()
+    }
+}
+
 /// Flat round-ish buttons for the strip (+ and ✕), highlighted on hover like Chrome's.
 struct StripButtonStyle: ButtonStyle {
     var round = false
@@ -579,13 +621,6 @@ private struct FrameReporter: View {
                 .onAppear { report(id, f) }
                 .onChange(of: f) { _, new in report(id, new) }
         }
-    }
-}
-
-struct StripFramesKey: PreferenceKey {
-    static let defaultValue: [UUID: CGRect] = [:]
-    static func reduce(value: inout [UUID: CGRect], nextValue: () -> [UUID: CGRect]) {
-        value.merge(nextValue()) { $1 }
     }
 }
 

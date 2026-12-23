@@ -212,7 +212,7 @@ enum PopupMenu {
         @objc func run() { action() }
     }
 
-    static func show(_ items: [(String, () -> Void)]) {
+    static func show(_ items: [(String, () -> Void)], checked: String? = nil) {
         let menu = NSMenu()
         var targets: [Target] = []
         for (title, action) in items {
@@ -220,6 +220,7 @@ enum PopupMenu {
             targets.append(t)
             let item = NSMenuItem(title: title, action: #selector(Target.run), keyEquivalent: "")
             item.target = t
+            if title == checked { item.state = .on }
             menu.addItem(item)
         }
         withExtendedLifetime(targets) {

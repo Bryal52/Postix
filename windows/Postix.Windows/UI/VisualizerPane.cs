@@ -107,6 +107,10 @@ public sealed class VisualizerPane : DockPanel
 /// The page can't navigate away; links open in the default browser.
 sealed class WebView2Host : NativeControlHost
 {
+    /// For the native check: runs a script in the page; null until the page is there.
+    internal async Task<string?> Eval(string js) => controller == null ? null : await controller.CoreWebView2.ExecuteScriptAsync(js);
+    internal string? StartError { get; private set; }
+
     readonly string html;
     /// A page too big for NavigateToString (2 MB) is loaded from a temporary file: only that file is allowed.
     string? ownFile;
@@ -171,7 +175,7 @@ sealed class WebView2Host : NativeControlHost
                 core.Navigate(ownFile);
             }
         }
-        catch (Exception e) { Log.Error("visualizer", "WebView2 could not start: " + e.Message); }
+        catch (Exception e) { StartError = e.ToString(); Log.Error("visualizer", "WebView2 could not start: " + e.Message); }
     }
 
     void Resize()

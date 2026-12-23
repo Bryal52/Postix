@@ -55,8 +55,6 @@ public static class Vars
     /// {{name}} with the exact braces, for finding the token under the mouse.
     public static readonly Regex Token = new(@"\{\{([^{}]+)\}\}", RegexOptions.Compiled);
 
-    public static IEnumerable<string> Names(string text) =>
-        Pattern.Matches(text).Select(m => m.Groups[1].Value.Trim()).Where(n => n.Length > 0).Distinct();
 
     /// Postman's dynamic variables ({{$guid}}, {{$timestamp}}, …); a new value every time.
     public static string? Dynamic(string name)

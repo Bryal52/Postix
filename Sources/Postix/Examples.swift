@@ -239,8 +239,14 @@ final class MockSession: ObservableObject {
 
     init(collectionId: UUID) {
         self.collectionId = collectionId
-        port = MockServer.freePort(from: 4010)
+        let free = MockServer.freePort(from: 4010)
+        port = free
+        suggested = free
     }
+
+    /// The port Postix picked itself. If another program takes it before Start, the next free one is used;
+    /// a port the user typed is never swapped, its error is shown.
+    private var suggested: Int
 
     var url: String { "http://127.0.0.1:\(port)" }
 
@@ -255,7 +261,15 @@ final class MockSession: ObservableObject {
             }
         }
         do {
-            try s.start(port: port)
+            var attempt = 1
+            while true {
+                do { try s.start(port: port); break } catch {
+                    guard port == suggested, attempt < 10 else { throw error }
+                    port = MockServer.freePort(from: port + 1)
+                    suggested = port
+                    attempt += 1
+                }
+            }
             server = s
             running = true
             error = nil

@@ -1,5 +1,4 @@
 import AppKit
-import UniformTypeIdentifiers
 import PostixCore
 import SwiftUI
 

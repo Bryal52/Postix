@@ -43,6 +43,18 @@ public static partial class UiCheck
             Expect(s.RenameExample(ex[0].Id, "Order created") && s.Examples(pay.Id)[0].Name == "Order created" && s.Selected?.Name == "Order created", "examples: rename");
 
             // Mock server on 127.0.0.1: answers with the example
+            {
+                var late = new MockSession(); var first = late.Port;
+                using var other = new MockServer(c);
+                other.Start(first);
+                late.Start(c);
+                Expect(late.Running && late.Port != first, $"mock: a suggested port taken meanwhile is replaced ({first} → {late.Port}, {late.Error ?? "ok"})");
+                late.Stop();
+                var typed = new MockSession { Port = first };
+                typed.Start(c);
+                Expect(!typed.Running && typed.Port == first && typed.Error != null, "mock: a port the user typed is not swapped: " + typed.Error);
+                typed.Stop();
+            }
             s.StartMockServer(c.Id); Pump(4);
             var m = s.MockSession(c.Id);
             Expect(m.Running && s.Selected?.Kind == TabKind.Mock, $"mock: running on 127.0.0.1 ({m.Error ?? "ok"})");

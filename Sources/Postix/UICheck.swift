@@ -48,7 +48,7 @@ enum UICheck {
     final class Win {
         let host: NSHostingView<AnyView>
         let window: NSWindow
-        init<V: View>(_ view: V, model: AppModel, size: NSSize = NSSize(width: 1280, height: 820), dark: Bool = false) {
+        init<V: View>(_ view: V, model: AppModel, size: NSSize = NSSize(width: 1280, height: 820), dark: Bool = false, settle: TimeInterval = 0.5) {
             host = NSHostingView(rootView: AnyView(view.environmentObject(model).frame(width: size.width, height: size.height)))
             host.frame = NSRect(origin: .zero, size: size)
             // The same chrome as the real window: hidden, transparent title bar with traffic lights over the content.
@@ -64,7 +64,8 @@ enum UICheck {
             window.contentView = host
             window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
             host.layoutSubtreeIfNeeded()
-            spin(0.5)
+            CATransaction.flush()
+            if settle > 0 { spin(settle) }
         }
 
         func all<T: NSView>(_ type: T.Type) -> [T] {
@@ -187,6 +188,11 @@ enum UICheck {
             searchCompareChecks(shot: shot)
             examplesChecks(shot: shot)
             networkModeChecks(shot: shot)
+            print("ui-check: \(passed) passed, \(failures) failed")
+            return failures == 0 ? 0 : 1
+        }
+        if ProcessInfo.processInfo.environment["POSTIX_UI_CHECK"] == "tables" {
+            tables(shot: shot)
             print("ui-check: \(passed) passed, \(failures) failed")
             return failures == 0 ? 0 : 1
         }
@@ -449,10 +455,10 @@ enum UICheck {
                 }
             }
             // Authorization code: a real loopback listener; the "browser" follows the redirect itself
-            do {
+            for attempt in 1...5 {
                 let keepOpen = OAuthBrowser.open
                 defer { OAuthBrowser.open = keepOpen }
-                let port = Int.random(in: 49_500...60_500)
+                let port = freeLocalPort()
                 var a = t.spec.auth
                 a.oauthGrant = .authorizationCode; a.oauthAuthURL = "https://id.test/authorize"; a.oauthCallbackURL = "http://127.0.0.1:\(port)/cb"
                 var opened: URL?
@@ -470,10 +476,12 @@ enum UICheck {
                 }
                 spin(5) { got != nil || failure != nil }
                 _ = task
+                if got == nil, attempt < 5, failure?.contains("can't listen") == true { continue }   // taken in between: another port
                 let body = seen.tokenBodies.last ?? ""
                 expect(opened?.absoluteString.contains("code_challenge=") == true && got?.accessToken == "ACCESS-123456"
                        && body.contains("grant_type=authorization_code") && body.contains("code=CODE-9") && body.contains("code_verifier="),
                        "OAuth: authorization code with PKCE through the loopback redirect: \(failure ?? body)")
+                break
             }
             // Generate Code…
             var c = RequestTab()
@@ -938,6 +946,7 @@ enum UICheck {
         networkChecks(shot: shot)
 
         // 12. Stress: lots of tabs and data. Nothing slides out of place, nothing takes long to draw.
+        tables(shot: shot)
         stress(ws: ws, shot: shot)
 
         // 11. The log got the important events
@@ -1003,7 +1012,8 @@ enum UICheck {
         let app = AppModel(preview: ws, tabs: tabs, selected: tabs[60].id, history: history, transport: server)
         app.groups = groups
         var w: Win!
-        timed("open a window with 120 tabs", limit: 3000) { w = Win(ContentView(), model: app) }
+        timed("open a window with 120 tabs", limit: 3000) { w = Win(ContentView(), model: app, settle: 0) }
+        spin(0.5)
 
         func checkStrip(_ what: String) {
             spin(0.5)
@@ -1096,6 +1106,15 @@ enum UICheck {
     if let f = v as? NSTextField, f.stringValue == value { return f.convert(f.bounds, to: nil) }
     for c in v.subviews { if let r = fieldFrame(c, value: value) { return r } }
     return nil
+}
+
+/// A port the system says is free right now; a guessed number may be taken.
+func freeLocalPort() -> Int {
+    let s = socket(AF_INET, SOCK_STREAM, 0); defer { close(s) }
+    var a = sockaddr_in(); a.sin_family = sa_family_t(AF_INET); a.sin_addr.s_addr = inet_addr("127.0.0.1"); a.sin_port = 0
+    var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+    withUnsafeMutablePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { _ = bind(s, $0, len); _ = getsockname(s, $0, &len) } }
+    return Int(UInt16(bigEndian: a.sin_port))
 }
 
 /// Rows of buttons (low scroll views) whose content is wider than their place: something is cut off at the edge.

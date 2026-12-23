@@ -98,6 +98,4 @@ extension RequestCollection {
     }
 }
 
-extension CollectionItem {
-    public var isFolder: Bool { if case .folder = self { return true }; return false }
-}
+

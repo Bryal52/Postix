@@ -7,7 +7,18 @@ VERSION=1.3.0
 
 swift build -c release --product Postix
 swift build -c release --product postix-check
-BIN=.build/release/Postix
+IDENTITY=$(security find-identity -v -p codesigning | awk -F'"' '/"Apple Development: /{print $2; exit}')
+# Hardened runtime: other programs can't inject code into Postix or read its memory (tokens, passwords).
+# No entitlements on purpose. "allow-jit" would speed up only very heavy scripts, and with it JavaScriptCore can no
+# longer stop an endless one (the self-test catches that).
+sign() { codesign --force --options runtime --sign "${IDENTITY:--}" "$1"; }
+
+# The program as it ships: without debug symbols (15 MB -> 6 MB) and hardened. The checks run on this very file.
+BIN=.build/release/shipped/Postix
+mkdir -p .build/release/shipped
+cp .build/release/Postix "$BIN"
+strip -rSTx "$BIN" 2>/dev/null
+sign "$BIN"
 # Core tests, then the window check (types into fields, does what buttons do, off screen, fake server).
 .build/release/postix-check --selftest
 "$BIN" --ui-check "${TMPDIR:-/tmp}/postix-ui-check"
@@ -57,8 +68,7 @@ PLIST
 # (and Keychain items) to that certificate: they survive rebuilds, and another app cannot inherit them
 # just by using the same bundle identifier. Without the certificate the signature is ad hoc and pinned
 # to this exact build (macOS asks for permissions again after each rebuild) - never identifier-only.
-IDENTITY=$(security find-identity -v -p codesigning | awk -F'"' '/"Apple Development: /{print $2; exit}')
-codesign --force --sign "${IDENTITY:--}" "$APP"
+sign "$APP"
 codesign -d -r- "$APP" 2>&1 | grep designated
 codesign --verify --strict "$APP"
 

@@ -10,7 +10,11 @@ public sealed record CompareSource(string Id, string Title, string Detail, HttpR
 public sealed class MockSession
 {
     public Guid CollectionId { get; init; }
-    public int Port { get; set; } = MockServer.FreePort(4010);
+    public int Port { get; set; }
+    /// The port Postix picked itself. If another program takes it before Start, the next free one is used;
+    /// a port the user typed is never swapped, its error is shown.
+    int suggested;
+    public MockSession() => Port = suggested = MockServer.FreePort(4010);
     public MockServer? Server { get; private set; }
     public bool Running => Server?.IsRunning == true;
     public string? Error { get; private set; }
@@ -29,7 +33,15 @@ public sealed class MockSession
             if (Hits.Count > 500) Hits.RemoveRange(500, Hits.Count - 500);
             Changed?.Invoke();
         });
-        try { s.Start(Port); Server = s; Error = null; }
+        try
+        {
+            for (var attempt = 1; ; attempt++)
+            {
+                try { s.Start(Port); break; }
+                catch (MockServerException) when (Port == suggested && attempt < 10) { Port = suggested = MockServer.FreePort(Port + 1); }
+            }
+            Server = s; Error = null;
+        }
         catch (Exception e) { Error = e.Message; Server = null; }
         Changed?.Invoke();
     }

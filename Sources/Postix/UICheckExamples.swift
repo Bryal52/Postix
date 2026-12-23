@@ -46,6 +46,21 @@ extension UICheck {
         expect(app.examples(for: req.id).first?.name == "Order created", "examples: renamed")
 
         // Mock server: the collection answers with its examples on 127.0.0.1
+        do {
+            let s = MockSession(collectionId: UUID()), first = s.port
+            let other = MockServer(collection: coll)
+            if (try? other.start(port: first)) != nil {
+                s.start(coll)
+                expect(s.running && s.port != first, "mock: a suggested port taken meanwhile is replaced (\(first) → \(s.port), \(s.error ?? "ok"))")
+                s.stop()
+                let typed = MockSession(collectionId: UUID())
+                typed.port = first
+                typed.start(coll)
+                expect(!typed.running && typed.port == first && typed.error != nil, "mock: a port the user typed is not swapped: \(typed.error ?? "none")")
+                typed.stop()
+                other.stop()
+            }
+        }
         app.startMockServer(coll.id)
         let session = MockServers.shared.session(coll.id)
         spin(2) { session.running }

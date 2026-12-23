@@ -351,6 +351,23 @@ public struct RequestSpec: Codable, Equatable, Sendable {
         }
     }
 
+    /// Freshly parsed params with the ids of the rows already shown, so typing in the URL changes only the rows it
+    /// touches. (Parsing gives every row a new id, and the whole table was rebuilt on each keystroke.)
+    public static func keepingRows(_ old: [KV], _ new: [KV]) -> [KV] {
+        let shown = old.filter { $0.enabled && !($0.key.isEmpty && $0.value.isEmpty) }
+        func same(_ a: KV, _ b: KV) -> Bool { a.key == b.key && a.value == b.value }
+        var out = new
+        var start = 0
+        while start < min(shown.count, new.count), same(shown[start], new[start]) { out[start].id = shown[start].id; start += 1 }
+        var end = 0
+        while end < min(shown.count, new.count) - start, same(shown[shown.count - 1 - end], new[new.count - 1 - end]) {
+            out[new.count - 1 - end].id = shown[shown.count - 1 - end].id; end += 1
+        }
+        // In between: what was edited, by place.
+        for i in start..<max(start, min(shown.count, new.count) - end) { out[i].id = shown[i].id }
+        return out
+    }
+
     // MARK: Build
 
     /// Keeps {{variables}} for later; percent-encodes everything else that a form value needs.

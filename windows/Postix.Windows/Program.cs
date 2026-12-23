@@ -14,6 +14,7 @@ static class Program
             return Core.SelfTest.GrpcLive(args[gl + 1], gl + 2 < args.Length ? args[gl + 2] : null);
         if (args.Contains("--selftest")) { Core.NetworkMode.IsOnline = true; return Core.SelfTest.Run().GetAwaiter().GetResult(); }
         if (args.Length >= 2 && args[0] == "--ui-check") { Core.NetworkMode.IsOnline = true; return UI.UiCheck.Run(args[1]); }
+        if (args.Contains("--native-check")) return UI.NativeCheck.Run(BuildAvaloniaApp());
         BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
         return 0;
     }

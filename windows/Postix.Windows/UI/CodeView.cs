@@ -37,7 +37,6 @@ public sealed class CodeView : Border
 
     readonly string[] lines;
     readonly bool json;
-    public int LineCount => lines.Length;
 
     public CodeView(string text, bool json)
     {

@@ -123,7 +123,23 @@ public static partial class SelfTest
     /// The real browser step, with a fake "browser" that follows the redirect itself.
     static async Task LoopbackTests(string b)
     {
-        var port = 49500 + Random.Shared.Next(11000);
+        // A taken port is explained; the sign-in itself then runs on a free one, trying another if it gets taken meanwhile.
+        var taken = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        taken.Start();
+        var error = await LoopbackSignIn(b, ((System.Net.IPEndPoint)taken.LocalEndpoint).Port);
+        taken.Stop();
+        Check(error?.Contains("is busy") == true, "OAuth loopback: a busy port is explained: " + error);
+        for (var attempt = 1; attempt <= 10; attempt++)
+        {
+            error = await LoopbackSignIn(b, SelfTest.FreePort());
+            if (error?.Contains("is busy") != true) break;
+        }
+        Check(error == null, "OAuth authorization code: browser → loopback redirect → token (PKCE)" + (error == null ? "" : ": " + error));
+    }
+
+    /// null when the whole sign-in worked, else what went wrong.
+    static async Task<string?> LoopbackSignIn(string b, int port)
+    {
         var a = new Auth { Type = AuthType.oauth2, OAuthGrant = OAuthGrant.authorizationCode, OAuthAuthUrl = b + "/authorize", OAuthTokenUrl = b + "/token", OAuthClientId = "c", OAuthCallbackUrl = $"http://127.0.0.1:{port}/callback" };
         string? opened = null;
         var oldOpen = OAuthBrowser.Open;
@@ -138,10 +154,10 @@ public static partial class SelfTest
         {
             TokenCalls = 0;
             var t = await OAuthBrowser.SignIn(a, new OAuthTokenStore(), true, null, default);
-            Check(t.AccessToken == "T1" && opened?.Contains("code_challenge=") == true && LastTokenBody.Contains("code=CODE9") && LastTokenBody.Contains("code_verifier="),
-                "OAuth authorization code: browser → loopback redirect → token (PKCE)");
+            return t.AccessToken == "T1" && opened?.Contains("code_challenge=") == true && LastTokenBody.Contains("code=CODE9") && LastTokenBody.Contains("code_verifier=")
+                ? null : "wrong token request: " + LastTokenBody;
         }
-        catch (Exception e) { Check(false, "OAuth loopback sign-in: " + e.Message); }
+        catch (Exception e) { return e.Message; }
         finally { OAuthBrowser.Open = oldOpen; }
     }
 

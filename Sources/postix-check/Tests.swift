@@ -392,6 +392,17 @@ enum Tests {
         expect(VariableHint.info("$nope", layers: []).scope == "", "unknown dynamic")
     }
 
+    static func paramRowTests() {
+        let old = [KV("a", "1"), KV("b", "2"), KV("off", "x", enabled: false), KV("c", "3")]
+        func ids(_ new: [KV]) -> [Int?] { RequestSpec.keepingRows(old, new).map { r in old.firstIndex { $0.id == r.id } } }
+        expect(ids([KV("a", "1"), KV("b", "22"), KV("c", "3")]) == [0, 1, 3], "param rows: an edited one keeps its row")
+        expect(ids([KV("a", "1"), KV("n", "9"), KV("b", "2"), KV("c", "3")]) == [0, nil, 1, 3], "param rows: an added one is new, others stay")
+        expect(ids([KV("a", "1"), KV("c", "3")]) == [0, 3], "param rows: the others stay after a removal")
+        expect(ids([]) == [] && RequestSpec.keepingRows([], [KV("a", "1")]).count == 1, "param rows: from and to nothing")
+        let twins = [KV("a", "1"), KV("a", "1")]
+        expect(Set(RequestSpec.keepingRows(twins, [KV("a", "1"), KV("a", "1"), KV("a", "1")]).map(\.id)).count == 3, "param rows: ids never repeat")
+    }
+
     static func securityTests() {
         func T(_ url: String, method: String, headers: [Header], body: Data?) -> CurlTemplate {
             var t = try! CurlParser.parseTemplate("curl https://x.io")
@@ -501,6 +512,7 @@ enum Tests {
         logTests()
         jsonPathTests()
         variableHintTests()
+        paramRowTests()
         securityTests()
         keychainTests()
         bugReportTests()

@@ -242,11 +242,13 @@ struct KVTable: View {
     var allowFiles = false
     var addTitle = "Add"
     @UIState private var hovered: UUID?
+    @UIState private var live = LiveRows<KV>()
 
     private let rowHeight: CGFloat = 30
     private let line = Palette.border
 
     var body: some View {
+        let _ = live.rows = $rows
         GeometryReader { geo in
             let keyWidth = KVTable.keyWidth(geo.size.width)
             VStack(spacing: 0) {
@@ -271,8 +273,12 @@ struct KVTable: View {
 
                 ScrollView {
                     LazyVStack(spacing: 0) {
-                        ForEach($rows) { $row in
-                            rowView($row, keyWidth: keyWidth)
+                        ForEach(rows) { row in
+                            KVRow(row: live.binding(row), shown: row, keyTitle: keyTitle, valueTitle: valueTitle, allowFiles: allowFiles,
+                                  keyWidth: keyWidth, hovered: hovered == row.id,
+                                  onHover: { hovered = $0 ? row.id : (hovered == row.id ? nil : hovered) },
+                                  onDelete: { live.rows.wrappedValue.removeAll { $0.id == row.id } })
+                                .equatable()
                             Rectangle().fill(line).frame(height: 1)
                         }
                         HStack {
@@ -293,19 +299,45 @@ struct KVTable: View {
     private var cellDivider: some View { Rectangle().fill(line).frame(width: 1) }
 
     static func keyWidth(_ total: CGFloat) -> CGFloat { max(160, min(340, total * 0.32)) }
+}
 
-    private func rowView(_ row: Binding<KV>, keyWidth: CGFloat) -> some View {
-        let r = row.wrappedValue
-        return HStack(spacing: 0) {
-            Toggle("", isOn: row.enabled).labelsHidden().toggleStyle(.checkbox)
+/// One row of the key/value table. Equatable by what it shows, so SwiftUI rebuilds only rows that changed.
+struct KVRow: View, Equatable {
+    @Binding var row: KV
+    /// The row as it was when this view was built (`row` always reads the newest value).
+    let shown: KV
+    let keyTitle: String
+    let valueTitle: String
+    let allowFiles: Bool
+    let keyWidth: CGFloat
+    let hovered: Bool
+    let onHover: (Bool) -> Void
+    let onDelete: () -> Void
+    /// How many rows were built so far (window check).
+    static var built = 0
+
+    nonisolated static func == (a: KVRow, b: KVRow) -> Bool {
+        MainActor.assumeIsolated {
+            a.shown == b.shown && a.keyTitle == b.keyTitle && a.valueTitle == b.valueTitle && a.allowFiles == b.allowFiles
+                && a.keyWidth == b.keyWidth && a.hovered == b.hovered
+        }
+    }
+
+    private var cellDivider: some View { Rectangle().fill(Palette.border).frame(width: 1) }
+
+    var body: some View {
+        let r = shown
+        let _ = { KVRow.built += 1 }()
+        HStack(spacing: 0) {
+            Toggle("", isOn: $row.enabled).labelsHidden().toggleStyle(.checkbox)
                 .frame(width: 34)
             cellDivider
-            TextField(keyTitle, text: row.key)
+            TextField(keyTitle, text: $row.key)
                 .padding(.horizontal, 10)
                 .frame(width: keyWidth, alignment: .leading)
             cellDivider
             if allowFiles {
-                Picker("", selection: row.isFile) {
+                Picker("", selection: $row.isFile) {
                     Text("Text").tag(false)
                     Text("File").tag(true)
                 }
@@ -315,29 +347,31 @@ struct KVTable: View {
                 cellDivider
             }
             HStack(spacing: 6) {
-                TextField(r.isFile ? "file path" : valueTitle, text: row.value)
+                TextField(r.isFile ? "file path" : valueTitle, text: $row.value)
                 if r.isFile {
-                    Button("Choose…") { if let p = pickFile() { row.wrappedValue.value = p } }
+                    Button("Choose…") { if let p = pickFile() { row.value = p } }
                         .buttonStyle(.borderless).foregroundStyle(Brand.accent)
                 }
             }
             .padding(.horizontal, 10)
             .frame(maxWidth: .infinity, alignment: .leading)
-            Button { rows.removeAll { $0.id == r.id } } label: {
-                Image(systemName: "trash").font(.system(size: 11))
+            // Made only for the row under the pointer: a button with a tooltip per row is slow.
+            if hovered {
+                Button(action: onDelete) { Image(systemName: "trash").font(.system(size: 11)) }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 30)
+                    .help("Delete row")
+            } else {
+                Color.clear.frame(width: 30)
             }
-            .buttonStyle(.borderless)
-            .foregroundStyle(.secondary)
-            .frame(width: 30)
-            .opacity(hovered == r.id ? 1 : 0)
-            .help("Delete row")
         }
         .textFieldStyle(.plain)
         .font(.system(size: 12.5, design: .monospaced))
-        .frame(height: rowHeight)
+        .frame(height: 30)
         .foregroundStyle(r.enabled ? Color.primary : Color.secondary)
-        .background(hovered == r.id ? Palette.hover : Color.clear)
-        .onHover { hovered = $0 ? r.id : (hovered == r.id ? nil : hovered) }
+        .background(hovered ? Palette.hover : Color.clear)
+        .onHover(perform: onHover)
     }
 }
 
@@ -794,7 +828,7 @@ struct ParamsSection: View {
             .onChange(of: spec.url) { _, url in
                 var s = spec
                 s.params = rows
-                if s.url != url { rows = spec.params }
+                if s.url != url { rows = RequestSpec.keepingRows(rows, spec.params) }
             }
     }
 }

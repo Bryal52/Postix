@@ -125,6 +125,16 @@ public static partial class SelfTest
         Check(empty.Status == 404 && Encoding.UTF8.GetString(empty.Body).Contains("Save as Example"), "mock: empty collection explains how to add examples");
     }
 
+    /// Starts on `port`, or on the next free one when somebody takes it first.
+    static int StartOnFreePort(MockServer server, int port)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            try { server.Start(port); return port; }
+            catch (MockServerException) when (attempt < 10) { port = MockServer.FreePort(port + 1); }
+        }
+    }
+
     static async Task MockServerTests()
     {
         using var server = new MockServer(SampleExampleCollection());
@@ -132,7 +142,7 @@ public static partial class SelfTest
         Check(port >= 4010, "mock server: finds a free port from 4010");
         var hits = new List<MockHit>();
         server.Hit += h => { lock (hits) hits.Add(h); };
-        try { server.Start(port); } catch (Exception e) { Check(false, "mock server: starts: " + e.Message); return; }
+        try { port = StartOnFreePort(server, port); } catch (Exception e) { Check(false, "mock server: starts: " + e.Message); return; }
         Check(!MockServer.IsFree(port), "mock server: the port is taken while running");
         using (var other = new MockServer(new RequestCollection { Name = "x" }))
         {

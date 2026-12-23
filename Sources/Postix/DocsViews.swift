@@ -1,7 +1,6 @@
 import AppKit
 import PostixCore
 import SwiftUI
-import UniformTypeIdentifiers
 
 // MARK: - Descriptions in the model
 

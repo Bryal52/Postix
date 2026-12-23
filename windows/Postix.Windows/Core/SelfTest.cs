@@ -14,14 +14,32 @@ public static partial class SelfTest
         if (!ok) { failures++; lock (failed) failed.Add(what); }
     }
 
+    /// A port the system says is free right now. Guessing a number hits ports that are taken or, on Windows, reserved.
+    internal static int FreePort()
+    {
+        var l = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        l.Start();
+        try { return ((IPEndPoint)l.LocalEndpoint).Port; } finally { l.Stop(); }
+    }
+
+    /// The test server; another free port if someone took this one in between.
+    static (HttpListener, int) StartServer()
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            var port = FreePort();
+            var server = new HttpListener();
+            server.Prefixes.Add($"http://127.0.0.1:{port}/");
+            server.Prefixes.Add($"http://localhost:{port}/");
+            try { server.Start(); return (server, port); }
+            catch (HttpListenerException) when (attempt < 10) { }
+        }
+    }
+
     public static async Task<int> Run()
     {
         failures = 0;
-        var port = 19000 + Random.Shared.Next(900);
-        var server = new HttpListener();
-        server.Prefixes.Add($"http://127.0.0.1:{port}/");
-        server.Prefixes.Add($"http://localhost:{port}/");
-        server.Start();
+        var (server, port) = StartServer();
         var serving = Task.Run(() => Serve(server, port));
         var b = $"http://127.0.0.1:{port}";
 

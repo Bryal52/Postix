@@ -1,6 +1,5 @@
 import PostixCore
 import SwiftUI
-import UniformTypeIdentifiers
 
 struct Sidebar: View {
     @EnvironmentObject var app: AppModel
