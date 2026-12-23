@@ -41,4 +41,11 @@
   <ItemGroup>
     <AvaloniaResource Include="Assets\**" />
   </ItemGroup>
+  <!-- The trimmer comes in the version of whichever .NET SDK is installed, which breaks packages.lock.json on another
+       computer. Pinned like every other package, to one that runs on any .NET 10 SDK from 10.0.9 up; the .NET runtime that ships in the app is still the SDK's newest. -->
+  <Target Name="PinTrimmer" BeforeTargets="ProcessFrameworkReferences">
+    <ItemGroup>
+      <KnownILLinkPack Update="@(KnownILLinkPack)" Condition="'%(TargetFramework)' == 'net10.0'" ILLinkPackVersion="10.0.9" />
+    </ItemGroup>
+  </Target>
 </Project>
