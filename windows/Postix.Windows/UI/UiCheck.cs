@@ -31,7 +31,8 @@ public static partial class UiCheck
     static void Shot(Window w, string dir, string name)
     {
         Pump(4);
-        var frame = w.CaptureRenderedFrame();
+        // "using": without it the collector may free the picture while it is still being written.
+        using var frame = w.CaptureRenderedFrame();
         frame?.Save(Path.Combine(dir, name + ".png"));
     }
 

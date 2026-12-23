@@ -44,9 +44,15 @@ public static partial class UiCheck
 
             // Mock server on 127.0.0.1: answers with the example
             {
-                var late = new MockSession(); var first = late.Port;
+                // Another program may take the suggested port before this test does: then ask for a new one.
+                var late = new MockSession();
                 using var other = new MockServer(c);
-                other.Start(first);
+                for (var attempt = 1; ; attempt++)
+                {
+                    try { other.Start(late.Port); break; }
+                    catch (MockServerException) when (attempt < 10) { late = new MockSession(); }
+                }
+                var first = late.Port;
                 late.Start(c);
                 Expect(late.Running && late.Port != first, $"mock: a suggested port taken meanwhile is replaced ({first} → {late.Port}, {late.Error ?? "ok"})");
                 late.Stop();
