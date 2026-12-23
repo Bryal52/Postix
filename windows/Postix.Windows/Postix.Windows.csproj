@@ -11,6 +11,7 @@
     <Version>1.3.0</Version>
     <ApplicationIcon>Assets\postix.ico</ApplicationIcon>
     <AvaloniaUseCompiledBindingsByDefault>false</AvaloniaUseCompiledBindingsByDefault>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
     <BuiltInComInteropSupport>true</BuiltInComInteropSupport>
     <InvariantGlobalization>false</InvariantGlobalization>
     <!-- Exact versions of every dependency are pinned in packages.lock.json -->
