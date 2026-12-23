@@ -1,6 +1,6 @@
 # Postix — a Postman-like app for macOS and Windows
 
-## Features (1.3.0)
+## Features (1.3.1)
 
 Mac and Windows have the same features unless noted.
 
